@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module backoffice_test
+
+import hotspur
+import backoffice.{Kind}
+import backoffice/sqlite
+import hotspur/config
+import pooka/bit_array
+import pooka/http
+import pooka/httpc
+import pooka/int
+import pooka/list
+import pooka/string
+import sqliter
+import sqliter/value
+import whiplash
+
+_db() -> sqliter.Connection {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL UNIQUE, body TEXT, price REAL, published BOOLEAN NOT NULL DEFAULT 0, contact_email TEXT, released DATE, status TEXT NOT NULL DEFAULT 'draft', created_at DATETIME DEFAULT CURRENT_TIMESTAMP);"
+  )
+  db
+}
+
+_seed(db: sqliter.Connection, count: Int) -> Nil {
+  list.each(list.range(1, count + 1), fn(n) {
+    let assert Ok(_) = sqliter.execute(
+      db,
+      "INSERT INTO books (title, price, published) VALUES (?, ?, ?)",
+      value.Positional([
+        value.Text("Book " + string.pad_start(int.to_string(n), 2, "0")),
+        value.Real(int.to_float(n) |> fn(r) {
+          let assert Ok(f) = r
+          f
+        }),
+        value.Integer(n % 2)
+      ])
+    )
+    Nil
+  })
+}
+
+test "a SQLite table becomes fields with sensible kinds" {
+  let books = sqlite.table(_db(), "books")
+  let described = list.map(books.fields, fn(field: backoffice.Field) {
+    #(field.name, field.kind, field.required, field.listed, field.editable)
+  })
+  assert described == [
+    #("id", Kind.Integer, False, True, False),
+    #("title", Kind.Text, True, True, True),
+    #("body", Kind.LongText, False, False, True),
+    #("price", Kind.Decimal, False, True, True),
+    #("published", Kind.Boolean, False, True, True),
+    #("contact_email", Kind.Email, False, True, True),
+    #("released", Kind.Date, False, False, True),
+    #("status", Kind.Text, False, False, True),
+    #("created_at", Kind.DateTime, False, False, False)
+  ]
+  assert books.label == "Books"
+  let missing = sqlite.table(_db(), "nowhere")
+  let assert Error(message) = missing.page(
+    backoffice.Query("", "", False, 0, 10)
+  )
+  assert string.contains(message, "nowhere")
+}
+
+test "a SQLite resource pages, searches, sorts and writes" {
+  let db = _db()
+  _seed(db, 30)
+  let books = sqlite.table(db, "books")
+  let assert Ok(first) = books.page(backoffice.Query("", "", False, 0, 25))
+  assert first.total == 30
+  assert list.length(first.records) == 25
+  let assert Ok(found) = books.page(
+    backoffice.Query("Book 0", "title", True, 0, 25)
+  )
+  assert found.total == 9
+  let assert [top, ..] = found.records
+  assert top.get("title") == "Book 09"
+  assert top.get("published") == "true"
+  // A search is text, never a pattern.
+  let assert Ok(none) = books.page(backoffice.Query("%", "", False, 0, 25))
+  assert none.total == 0
+  // An unknown sort falls back to the key rather than reaching the SQL.
+  let assert Ok(_) = books.page(
+    backoffice.Query("", "title; DROP TABLE books", False, 0, 5)
+  )
+  let assert Ok(created) = books.create(
+    [
+      #("title", "Emma"),
+      #("body", "A novel"),
+      #("price", "12.5"),
+      #("published", "true"),
+      #("contact_email", ""),
+      #("released", "1815-12-23")
+    ]
+  )
+  assert created.get("price") == "12.5"
+  assert created.get("contact_email") == ""
+  let assert Ok(updated) = books.update(
+    created.id,
+    [#("title", "Emma, again"), #("published", "false")]
+  )
+  assert updated.get("title") == "Emma, again"
+  assert updated.get("published") == "false"
+  assert updated.get("body") == "A novel"
+  let assert Error([#("", duplicate)]) = books.create([#("title", "Book 01")])
+  assert string.contains(duplicate, "Another record already has this value")
+  // An empty NOT NULL column with a default takes the default.
+  let assert Ok(defaulted) = books.create(
+    [#("title", "Defaults"), #("status", "")]
+  )
+  assert defaulted.get("status") == "draft"
+  let assert Ok(kept) = books.update(
+    defaulted.id,
+    [#("title", "Defaults"), #("status", "")]
+  )
+  assert kept.get("status") == "draft"
+  let assert Ok(Nil) = books.delete(created.id)
+  assert books.find(created.id) == Ok(None)
+}
+
+test "submitted values are checked against their kinds" {
+  let books = sqlite.table(_db(), "books")
+  assert backoffice.validate(
+    books.fields,
+    [
+      #("title", ""),
+      #("price", "cheap"),
+      #("released", "1815-13-01"),
+      #("contact_email", "nobody"),
+      #("published", "false")
+    ]
+  ) ==
+  [
+    #("title", "can't be empty"),
+    #("price", "must be a number"),
+    #("contact_email", "must be an email address"),
+    #("released", "must be a date, as in 2026-12-01")
+  ]
+  assert backoffice.validate(
+    books.fields,
+    [#("title", "Fine"), #("price", "3"), #("released", "2026-12-01")]
+  ) == []
+  let status = backoffice.field("status", Kind.Text).one_of(["draft", "live"])
+  assert backoffice.validate([status], [#("status", "gone")]) == [
+    #("status", "must be one of draft, live")
+  ]
+}
+
+test "the panel stays off without ADMIN_PASSWORD" {
+  let application = hotspur.Application(
+    [],
+    [],
+    [],
+    hotspur.Environment.Test,
+    False
+  )
+  let mounted = backoffice.mount(
+    application,
+    backoffice.Admin("/admin", "Admin", [])
+  )
+  assert mounted.routes == []
+}
+
+_token() -> String {
+  string.repeat("AB", 32)
+}
+
+_credentials() -> backoffice.Credentials {
+  backoffice.Credentials(
+    "editor",
+    "correct horse battery",
+    string.repeat("k", 32)
+  )
+}
+
+_request(method: http.Method, path: String, cookie: String, body: String) -> http.Request {
+  let request = http.default_request().with_method(method).with_path(path).with_header(
+    "cookie",
+    "csrf=" + _token() + "; " + cookie
+  )
+  match body {
+    "" -> request
+    _ -> request.with_header(
+      "content-type",
+      "application/x-www-form-urlencoded"
+    ).with_body(
+      bit_array.from_string(body + "&_csrf=" + _token())
+    )
+  }
+}
+
+_session(response: http.Response) -> String {
+  let assert Some(found) = list.find(
+    http.header_values(response.headers, "set-cookie"),
+    fn(cookie) { string.starts_with(cookie, "hotspur_admin=") }
+  )
+  let assert Some(#(pair, _)) = string.split_once(found, ";")
+  pair
+}
+
+_text(response: http.Response) -> String {
+  let assert Ok(text) = response.text()
+  text
+}
+
+test "sign in, then create, edit, find and delete a record" {
+  let db = _db()
+  _seed(db, 3)
+  let panel = backoffice.Admin(
+    "/admin",
+    "Shop admin",
+    [sqlite.table(db, "books")]
+  )
+  let routes = backoffice.routes(panel, _credentials())
+  let send = fn(request) {
+    hotspur.dispatch(
+      routes,
+      hotspur.Environment.Test,
+      request
+    )
+  }
+  let away = send(_request(http.Get(), "/admin/books", "", ""))
+  assert away.status == 303 || away.status == 302
+  assert away.header("location") == Some("/admin/login?next=%2Fadmin%2Fbooks")
+  let wrong = send(
+    _request(http.Post(), "/admin/login", "", "user=editor&password=nope")
+  )
+  assert wrong.status == 401
+  let forged = send(
+    http.default_request().with_method(http.Post()).with_path("/admin/login").with_header(
+      "content-type",
+      "application/x-www-form-urlencoded"
+    ).with_body(<<"user=editor&password=correct+horse+battery":utf8>>)
+  )
+  assert forged.status == 403
+  let signed = send(
+    _request(
+      http.Post(),
+      "/admin/login",
+      "",
+      "user=editor&password=correct+horse+battery&next=%2Fadmin%2Fbooks"
+    )
+  )
+  assert signed.header("location") == Some("/admin/books")
+  let session = _session(signed)
+  let elsewhere = send(
+    _request(
+      http.Post(),
+      "/admin/login",
+      "",
+      "user=editor&password=correct+horse+battery&next=%2F%2Fevil.example"
+    )
+  )
+  assert elsewhere.header("location") == Some("/admin")
+  let dashboard = send(_request(http.Get(), "/admin", session, ""))
+  assert dashboard.status == 200
+  assert string.contains(_text(dashboard), "3 records")
+  assert dashboard.header("x-frame-options") == Some("DENY")
+  let invalid = send(
+    _request(
+      http.Post(),
+      "/admin/books",
+      session,
+      "title=&price=lots&published=true"
+    )
+  )
+  assert invalid.status == 422
+  assert string.contains(_text(invalid), "can&#39;t be empty")
+  assert string.contains(_text(invalid), "value=\"lots\"")
+  let created = send(
+    _request(
+      http.Post(),
+      "/admin/books",
+      session,
+      "title=%3Cb%3EEmma%3C%2Fb%3E&price=9&published=true"
+    )
+  )
+  let assert Some(location) = created.header("location")
+  assert string.starts_with(location, "/admin/books/4")
+  let shown = send(_request(http.Get(), "/admin/books/4", session, ""))
+  assert string.contains(_text(shown), "&lt;b&gt;Emma&lt;/b&gt;")
+  assert !string.contains(_text(shown), "<b>Emma</b>")
+  let edited = send(
+    _request(http.Post(), "/admin/books/4", session, "title=Emma&price=10")
+  )
+  assert edited.status == 303 || edited.status == 302
+  let listed = send(
+    _request(http.Get(), "/admin/books", session, "").with_query(
+      [#("q", "Emma"), #("sort", "price"), #("dir", "desc")]
+    )
+  )
+  assert string.contains(_text(listed), "1 records")
+  let gone = send(
+    _request(http.Post(), "/admin/books/4/delete", session, "confirm=yes")
+  )
+  assert gone.header("location") == Some("/admin/books?notice=deleted")
+  assert send(_request(http.Get(), "/admin/books/4", session, "")).status == 404
+  assert send(_request(http.Get(), "/admin/nothing", session, "")).status == 404
+  // A cookie signed under another password no longer opens the panel.
+  let changed = backoffice.routes(
+    panel,
+    backoffice.Credentials(
+      "editor",
+      "a different password",
+      string.repeat("k", 32)
+    )
+  )
+  let refused = hotspur.dispatch(
+    changed,
+    hotspur.Environment.Test,
+    _request(http.Get(), "/admin", session, "")
+  )
+  assert refused.status == 303 || refused.status == 302
+  let out = send(_request(http.Post(), "/admin/logout", session, "x=1"))
+  assert string.contains(_session(out), "hotspur_admin=")
+}
+
+_multipart(dry: Bool, csv: String) -> BitArray {
+  let dry_part = match dry {
+    True -> "--XyZ\r\nContent-Disposition: form-data; name=\"dry_run\"\r\n\r\ntrue\r\n"
+    False -> ""
+  }
+  bit_array.from_string(
+    "--XyZ\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n" + _token() + "\r\n" + dry_part +
+    "--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"books.csv\"\r\nContent-Type: text/csv\r\n\r\n" + csv + "\r\n--XyZ--\r\n"
+  )
+}
+
+test "CSV import checks every row first, then creates and updates; export neutralises formulas" {
+  let db = _db()
+  _seed(db, 2)
+  let application = hotspur.Application(
+    [],
+    [],
+    [],
+    hotspur.Environment.Test,
+    False
+  )
+  let mounted = backoffice.mount_with(
+    application,
+    backoffice.Admin("/admin", "Shop admin", [sqlite.table(db, "books")]),
+    _credentials()
+  )
+  let assert Ok(site) = hotspur.start_with(
+    whiplash.options(0),
+    mounted,
+    config.default_limits(),
+    config.Uploads("/tmp/hotspur-admin-test/uploads", 1048576, 4, 16, 4, 0)
+  )
+  let base = "http://127.0.0.1:" + int.to_string(site.port)
+  let assert Ok(login) = http.post(base + "/admin/login")
+  let assert Ok(signed) = httpc.send(
+    login.with_header("content-type", "application/x-www-form-urlencoded").with_header(
+      "cookie",
+      "csrf=" + _token()
+    ).with_body(
+      bit_array.from_string(
+        "user=editor&password=correct+horse+battery&_csrf=" + _token()
+      )
+    )
+  )
+  let session = _session(signed)
+  let send_csv = fn(dry: Bool, csv: String) {
+    let assert Ok(request) = http.post(base + "/admin/books/import")
+    let assert Ok(response) = httpc.send(
+      request.with_header("content-type", "multipart/form-data; boundary=XyZ").with_header(
+        "cookie",
+        "csrf=" + _token() + "; " + session
+      ).with_body(_multipart(dry, csv))
+    )
+    response
+  }
+  let bad = send_csv(False, "title,price,colour\nX,1,red\n")
+  let broken = send_csv(False, "title,price\nFine,1\n,2\nOther,cheap\n")
+  let dry = send_csv(True, "title,price\nOnly checked,1\n")
+  let semicolons = send_csv(
+    False,
+    "id;title;published\n;Semi;yes\n1;Renamed;no\n"
+  )
+  let assert Ok(export) = httpc.send({
+    let assert Ok(request) = http.get(base + "/admin/books/export")
+    request.with_header("cookie", session)
+  })
+  whiplash.stop(site)
+  assert bad.status == 422
+  assert string.contains(_text(bad), "Unknown column “colour”.")
+  assert broken.status == 422
+  assert string.contains(_text(broken), "Nothing was imported")
+  assert string.contains(_text(broken), "Row 3: title can&#39;t be empty")
+  assert string.contains(_text(broken), "Row 4: price must be a number")
+  assert dry.status == 200
+  assert string.contains(
+    _text(dry),
+    "1 new and 0 updated records would be imported."
+  )
+  assert semicolons.status == 200
+  assert string.contains(
+    _text(semicolons),
+    "1 new and 1 updated records were imported."
+  )
+  let books = sqlite.table(db, "books")
+  let assert Ok(page) = books.page(backoffice.Query("", "", False, 0, 10))
+  assert page.total == 3
+  let assert Ok(Some(renamed)) = books.find("1")
+  assert renamed.get("title") == "Renamed"
+  assert renamed.get("published") == "false"
+  assert export.status == 200
+  assert export.header("content-type") == Some("text/csv; charset=utf-8")
+  let lines = string.split(_text(export), "\r\n")
+  let assert [header, ..] = lines
+  assert header == "id,title,body,price,published,contact_email,released,status,created_at"
+  assert list.length(lines) == 5
+}
+
+_signed_in(routes: List(hotspur.Route)) -> String {
+  let signed = hotspur.dispatch(
+    routes,
+    hotspur.Environment.Test,
+    _request(
+      http.Post(),
+      "/admin/login",
+      "",
+      "user=editor&password=correct+horse+battery"
+    )
+  )
+  _session(signed)
+}
+
+test "sign-in rotates a server-side session, and sign-out ends it everywhere" {
+  let panel = backoffice.Admin(
+    "/admin",
+    "Shop admin",
+    [sqlite.table(_db(), "books")]
+  )
+  let routes = backoffice.routes(panel, _credentials())
+  let send = fn(request) {
+    hotspur.dispatch(
+      routes,
+      hotspur.Environment.Test,
+      request
+    )
+  }
+  let first = _signed_in(routes)
+  let second = _signed_in(routes)
+  // Each sign-in is a new session.
+  assert first != second
+  assert send(_request(http.Get(), "/admin", first, "")).status == 200
+  let _ = send(_request(http.Post(), "/admin/logout", first, "x=1"))
+  // A copy of the cookie made before signing out no longer opens the panel.
+  let after = send(_request(http.Get(), "/admin", first, ""))
+  assert after.status == 303 || after.status == 302
+  assert send(_request(http.Get(), "/admin", second, "")).status == 200
+}
+
+test "a resource offers only its allowed actions, and a policy decides per user" {
+  let db = _db()
+  _seed(db, 2)
+  let books = sqlite.table(db, "books").only(
+    [backoffice.Action.View, backoffice.Action.Export]
+  )
+  let panel = backoffice.Admin("/admin", "Shop admin", [books]).with_policy(
+    fn(user, _, action) {
+      user == "editor" && action != backoffice.Action.Export
+    }
+  )
+  let routes = backoffice.routes(panel, _credentials())
+  let send = fn(request) {
+    hotspur.dispatch(
+      routes,
+      hotspur.Environment.Test,
+      request
+    )
+  }
+  let session = _signed_in(routes)
+  let list_page = send(_request(http.Get(), "/admin/books", session, ""))
+  assert list_page.status == 200
+  let assert Ok(html) = list_page.text()
+  assert !string.contains(html, "/admin/books/new")
+  assert !string.contains(html, "Import CSV")
+  // Export is allowed by the resource but refused by the policy.
+  assert !string.contains(html, "Export CSV")
+  assert send(_request(http.Get(), "/admin/books/export", session, "")).status == 403
+  assert send(_request(http.Get(), "/admin/books/new", session, "")).status == 403
+  assert send(_request(http.Post(), "/admin/books", session, "title=Nope")).status == 403
+  assert send(_request(http.Post(), "/admin/books/1/delete", session, "x=1")).status == 403
+  assert send(_request(http.Get(), "/admin/books/1", session, "")).status == 200
+  let assert Ok(page) = books.page(backoffice.Query("", "", False, 0, 10))
+  assert page.total == 2
+}
+
+test "sensitive fields are never shown, searched or exported, and empty keeps them" {
+  let assert Ok(db) = sqliter.open(sqliter.Memory(), sqliter.defaults())
+  let assert Ok(_) = sqliter.execute_script(
+    db,
+    "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, password_hash TEXT NOT NULL, api_token TEXT); INSERT INTO users (email, password_hash, api_token) VALUES ('ada@example.com', 'hash-secret-123', 'tok-secret-456');"
+  )
+  let users = sqlite.table(db, "users")
+  let assert Some(hash) = list.find(users.fields, fn(field: backoffice.Field) {
+    field.name == "password_hash"
+  })
+  assert hash.redacted && !hash.listed
+  let routes = backoffice.routes(
+    backoffice.Admin("/admin", "Admin", [users]),
+    _credentials()
+  )
+  let send = fn(request) {
+    hotspur.dispatch(
+      routes,
+      hotspur.Environment.Test,
+      request
+    )
+  }
+  let session = _signed_in(routes)
+  let pages = [
+    send(_request(http.Get(), "/admin/users", session, "")),
+    send(_request(http.Get(), "/admin/users/1", session, "")),
+    send(_request(http.Get(), "/admin/users/1/edit", session, "")),
+    send(_request(http.Get(), "/admin/users/export", session, ""))
+  ]
+  list.each(pages, fn(response: http.Response) {
+    let assert Ok(text) = response.text()
+    assert !string.contains(text, "hash-secret-123")
+    assert !string.contains(text, "tok-secret-456")
+  })
+  let assert Ok(searched) = users.page(
+    backoffice.Query("secret", "", False, 0, 10)
+  )
+  assert searched.total == 0
+  // Saving with the sensitive inputs left empty keeps their values.
+  let saved = send(
+    _request(
+      http.Post(),
+      "/admin/users/1",
+      session,
+      "email=ada%40lovelace.example&password_hash=&api_token="
+    )
+  )
+  assert saved.status == 303 || saved.status == 302
+  let assert Ok(Some(after)) = users.find("1")
+  assert after.get("email") == "ada@lovelace.example"
+  assert after.get("password_hash") == "hash-secret-123"
+  assert after.get("api_token") == "tok-secret-456"
+  // A value typed in replaces it.
+  let _ = send(
+    _request(
+      http.Post(),
+      "/admin/users/1",
+      session,
+      "email=ada%40lovelace.example&password_hash=new-hash&api_token="
+    )
+  )
+  let assert Ok(Some(changed)) = users.find("1")
+  assert changed.get("password_hash") == "new-hash"
+}

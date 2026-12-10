@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Public functions of the spurs that the feature tests reach only
+// indirectly.
+
+module surface_test
+
+import hotspur as app
+import pooka/env
+import pooka/http
+import pooka/list
+import backoffice
+import backoffice/sqlite
+import sqliter
+import sqliter/row
+import sqliter/value
+
+test "every action lists them all once" {
+  let actions = backoffice.every_action()
+  assert list.contains(actions, backoffice.Action.View)
+  assert list.contains(actions, backoffice.Action.Export)
+  assert list.length(list.unique(actions)) == list.length(actions)
+}
+
+test "credentials need a long enough password" {
+  let assert Ok(Nil) = env.unset("ADMIN_PASSWORD")
+  let assert Error("set ADMIN_PASSWORD to turn it on") = backoffice.credentials(
+    app.Environment.Test
+  )
+  let assert Ok(Nil) = env.set("ADMIN_PASSWORD", "short")
+  let assert Error("ADMIN_PASSWORD needs at least 12 characters") = backoffice.credentials(
+    app.Environment.Test
+  )
+  let assert Ok(Nil) = env.set("ADMIN_PASSWORD", "a long enough password")
+  let assert Ok(found) = backoffice.credentials(app.Environment.Test)
+  assert found.user == "admin"
+  let assert Ok(Nil) = env.unset("ADMIN_PASSWORD")
+}
+
+test "the panel's routes come with or without extra tools" {
+  let panel = backoffice.Admin("/admin", "Shop admin", [])
+  let credentials = backoffice.Credentials(
+    "admin",
+    "a long enough password",
+    "a key of at least thirty-two bytes"
+  )
+  let routes = backoffice.routes_in(panel, credentials, app.Environment.Test)
+  let tool = app.get("/admin/report", fn(_request) { http.text(200, "report") })
+  let with_tool = backoffice.routes_with_tools(
+    panel,
+    credentials,
+    app.Environment.Test,
+    [tool]
+  )
+  assert list.length(with_tool) > list.length(routes)
+  let application = app.Application(
+    [],
+    [],
+    [],
+    app.Environment.Development,
+    True
+  )
+  let assert Ok(Nil) = env.set("ADMIN_PASSWORD", "a long enough password")
+  let mounted = backoffice.mount_with_tools(application, panel, [tool])
+  assert list.length(mounted.routes) >= list.length(with_tool)
+  let assert Ok(Nil) = env.unset("ADMIN_PASSWORD")
+}
+
+test "audit events are stored" {
+  let outcome = sqliter.with_connection(
+    sqliter.Memory(),
+    sqliter.defaults(),
+    fn(db) {
+      let _ = sqliter.execute(
+        db,
+        "CREATE TABLE hotspur_admin_audit (actor TEXT, action TEXT, resource TEXT, record_id TEXT, request_id TEXT)",
+        value.none()
+      )?
+      let assert Ok(Nil) = sqlite.record_audit(
+        db,
+        backoffice.AuditEvent("ada", "update", "books", "7", "req-1")
+      )
+      sqliter.query_as(
+        db,
+        "SELECT actor FROM hotspur_admin_audit",
+        value.none(),
+        fn(found) {
+          row.text(found, 0)
+        }
+      )
+    }
+  )
+  assert outcome == Ok(["ada"])
+}

@@ -1,0 +1,1878 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// An admin panel: sign in, then list, search, create, edit, delete,
+//// import and export the records of the resources an app registers.
+////
+//// The panel is off until an app mounts it and sets `ADMIN_PASSWORD`, in
+//// the environment or, in development, `.env`. `ADMIN_USER` names the one
+//// account (`admin` by default). Sign-ins are signed with
+//// `SECRET_KEY_BASE`; a development server without one makes a key for
+//// each run. Production refuses to mount without it.
+////
+//// ```pooka
+//// module main
+////
+//// import hotspur as server
+//// import pooka/http
+//// import admin
+//// import backoffice/sqlite
+//// import sqliter
+////
+//// build(db: sqliter.Session, environment: server.Environment) -> server.Application {
+////   let routes = [server.get("/", fn(_request) { http.text(200, "Blog") })]
+////   let application = server.Application(routes, [], [], environment, True)
+////   backoffice.mount(application, backoffice.Admin("/admin", "Blog admin", [
+////     sqlite.table(db, "posts"),
+////     sqlite.table(db, "comments").configure("body", fn(field) { field.unlisted() }),
+////     sqlite.table(db, "payments").only([backoffice.Action.View, backoffice.Action.Export]),
+////   ]))
+//// }
+////
+//// main() {
+////   let outcome = sqliter.with_connection(sqliter.Memory(), sqliter.defaults(), fn(db) {
+////     let _ = sqliter.execute_script(
+////       db,
+////       "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT NOT NULL);" +
+////       "CREATE TABLE comments (id INTEGER PRIMARY KEY, body TEXT NOT NULL);" +
+////       "CREATE TABLE payments (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL);"
+////     )
+////     Ok(build(db, server.Environment.Development).routes != [])
+////   })
+////   assert outcome == Ok(True)
+//// }
+//// ```
+////
+//// A resource is the contract between the panel and an app's data: its
+//// fields and five functions to page, find, create, update and delete
+//// records. `admin/sqlite` builds one from a SQLite table; any
+//// other store can supply its own.
+////
+//// Sign-in is deliberately simple for now: one account, a password
+//// compared in constant time, a slowed reply after a failure, and a signed
+//// cookie that lasts eight hours and ends when the password changes.
+
+module backoffice
+
+import comma
+import hotspur as app
+import hotspur/auth
+import hotspur/config
+import hotspur/diagnostics
+import hotspur/form
+import plurally
+import hotspur/navigation
+import cookiejar
+import hotspur/session
+import hotspur/theme
+import hotspur/upload
+import loggit
+import pooka/bit_array
+import pooka/file
+import pooka/float
+import pooka/http
+import pooka/int
+import pooka/list
+import pooka/otp
+import pooka/string
+
+// --- the contract -----------------------------------------------------------
+
+/// How a field is edited and checked.
+enum Kind {
+  Text,
+  LongText,
+  Integer,
+  Decimal,
+  Boolean,
+  Date,
+  DateTime,
+  Email,
+  Url,
+  Choice
+}
+
+/// One field of a resource: its column name, the label people read, its
+/// kind, whether it must be filled in, whether the list shows it, whether
+/// people may edit it, the options of a `Choice`, and whether its value is
+/// kept out of sight (see `sensitive`).
+class Field(
+  name: String,
+  label: String,
+  kind: Kind,
+  required: Bool,
+  listed: Bool,
+  editable: Bool,
+  choices: List(String),
+  redacted: Bool
+) {
+  labelled(text: String) -> Field {
+    Field(name, text, kind, required, listed, editable, choices, redacted)
+  }
+
+  /// Refuse an empty value.
+  mandatory() -> Field {
+    Field(name, label, kind, True, listed, editable, choices, redacted)
+  }
+
+  /// Accept an empty value.
+  optional() -> Field {
+    Field(name, label, kind, False, listed, editable, choices, redacted)
+  }
+
+  /// Leave the field out of the list of records; it still shows on a
+  /// record's own page.
+  unlisted() -> Field {
+    Field(name, label, kind, required, False, editable, choices, redacted)
+  }
+
+  /// Show the field in the list of records.
+  listed_too() -> Field {
+    Field(name, label, kind, required, True, editable, choices, redacted)
+  }
+
+  /// Show the field but never change it.
+  read_only() -> Field {
+    Field(name, label, kind, False, listed, False, choices, redacted)
+  }
+
+  /// Edit the field another way.
+  as_kind(other: Kind) -> Field {
+    Field(name, label, other, required, listed, editable, choices, redacted)
+  }
+
+  /// Offer a fixed set of values.
+  one_of(options: List(String)) -> Field {
+    Field(
+      name,
+      label,
+      Kind.Choice,
+      required,
+      listed,
+      editable,
+      options,
+      redacted
+    )
+  }
+
+  /// Keep the value out of sight, as for a password hash or a token: never
+  /// listed, shown, searched or exported. Its edit input starts empty, and
+  /// leaving it empty keeps the stored value.
+  sensitive() -> Field {
+    Field(name, label, kind, required, False, editable, choices, True)
+  }
+}
+
+/// A field of `kind`, labelled from its name, optional, listed and
+/// editable.
+field(name: String, kind: Kind) -> Field {
+  Field(name, plurally.label(name), kind, False, True, True, [], False)
+}
+
+/// A record as the panel sees it: its id and its values as text, by field
+/// name. Booleans are `true` or `false`; an empty value is `""`.
+class Record(id: String, values: List(#(String, String))) {
+  get(name: String) -> String {
+    match list.key_find(values, name) {
+      Some(found) -> found
+      None -> ""
+    }
+  }
+}
+
+/// What a list page asks for: text to search for, a field to sort by
+/// (`""` for the resource's own order), the direction, and the window.
+class Query(
+  search: String,
+  sort: String,
+  descending: Bool,
+  offset: Int,
+  limit: Int
+)
+
+/// One window of records, and how many match in all.
+class Page(records: List(Record), total: Int)
+
+/// What people can do with a resource's records.
+enum Action {
+  View,
+  Create,
+  Update,
+  Delete,
+  Import,
+  Export
+}
+
+/// Every action: what a resource allows unless told otherwise.
+every_action() -> List(Action) {
+  [
+    Action.View,
+    Action.Create,
+    Action.Update,
+    Action.Delete,
+    Action.Import,
+    Action.Export
+  ]
+}
+
+/// What the panel can do with one kind of record. `slug` is its path
+/// segment, as in `/admin/posts`; `allowed` lists the actions the panel
+/// offers for it.
+class Resource(
+  slug: String,
+  label: String,
+  fields: List(Field),
+  pager: fn(Query) -> Result(Page, String),
+  finder: fn(String) -> Result(Option(Record), String),
+  creator: fn(List(#(String, String))) -> Result(
+    Record,
+    List(#(String, String))
+  ),
+  updater: fn(String, List(#(String, String))) -> Result(
+    Record,
+    List(#(String, String))
+  ),
+  deleter: fn(String) -> Result(Nil, String),
+  allowed: List(Action)
+) {
+  page(query: Query) -> Result(Page, String) {
+    pager(query)
+  }
+
+  find(id: String) -> Result(Option(Record), String) {
+    finder(id)
+  }
+
+  create(values: List(#(String, String))) -> Result(
+    Record,
+    List(#(String, String))
+  ) {
+    creator(values)
+  }
+
+  update(id: String, values: List(#(String, String))) -> Result(
+    Record,
+    List(#(String, String))
+  ) {
+    updater(id, values)
+  }
+
+  delete(id: String) -> Result(Nil, String) {
+    deleter(id)
+  }
+
+  labelled(text: String) -> Resource {
+    Resource(
+      slug,
+      text,
+      fields,
+      pager,
+      finder,
+      creator,
+      updater,
+      deleter,
+      allowed
+    )
+  }
+
+  /// Change one field, such as its label, kind or whether it is listed.
+  configure(name: String, change: fn(Field) -> Field) -> Resource {
+    let changed = list.map(fields, fn(found: Field) {
+      match found.name == name {
+        True -> change(found)
+        False -> found
+      }
+    })
+    Resource(
+      slug,
+      label,
+      changed,
+      pager,
+      finder,
+      creator,
+      updater,
+      deleter,
+      allowed
+    )
+  }
+
+  /// Leave a field out of the panel entirely.
+  without(name: String) -> Resource {
+    let kept = list.filter(fields, fn(found: Field) { found.name != name })
+    Resource(
+      slug,
+      label,
+      kept,
+      pager,
+      finder,
+      creator,
+      updater,
+      deleter,
+      allowed
+    )
+  }
+
+  /// Offer only these actions for this resource.
+  ///
+  /// ```pooka
+  /// module main
+  ///
+  /// import hotspur as server
+  /// import pooka/http
+  /// import admin
+  /// import backoffice/sqlite
+  /// import sqliter
+  ///
+  /// build(db: sqliter.Session, environment: server.Environment) -> server.Application {
+  ///   let routes = [server.get("/", fn(_request) { http.text(200, "Blog") })]
+  ///   let application = server.Application(routes, [], [], environment, True)
+  ///   backoffice.mount(application, backoffice.Admin("/admin", "Blog admin", [
+  ///     sqlite.table(db, "posts"),
+  ///     sqlite.table(db, "comments").configure("body", fn(field) { field.unlisted() }),
+  ///     sqlite.table(db, "payments").only([backoffice.Action.View, backoffice.Action.Export]),
+  ///   ]))
+  /// }
+  ///
+  /// main() {
+  ///   let outcome = sqliter.with_connection(sqliter.Memory(), sqliter.defaults(), fn(db) {
+  ///     let _ = sqliter.execute_script(
+  ///       db,
+  ///       "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT NOT NULL);" +
+  ///       "CREATE TABLE comments (id INTEGER PRIMARY KEY, body TEXT NOT NULL);" +
+  ///       "CREATE TABLE payments (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL);"
+  ///     )
+  ///     Ok(build(db, server.Environment.Development).routes != [])
+  ///   })
+  ///   assert outcome == Ok(True)
+  /// }
+  /// ```
+  only(actions: List(Action)) -> Resource {
+    Resource(
+      slug,
+      label,
+      fields,
+      pager,
+      finder,
+      creator,
+      updater,
+      deleter,
+      actions
+    )
+  }
+
+  /// Whether the panel offers `action` for this resource.
+  permits(action: Action) -> Bool {
+    list.contains(allowed, action)
+  }
+}
+
+/// A completed panel operation, with no submitted field values.
+class AuditEvent(
+  user: String,
+  action: String,
+  resource: String,
+  id: String,
+  request_id: String
+)
+
+/// A panel: where it is mounted, the title it shows, and its resources.
+class Admin(path: String, title: String, resources: List(Resource)) {
+  /// Whether `user` may take `action` on the resource `slug`, beyond what
+  /// the resource itself allows. Anyone signed in may, unless a policy
+  /// says otherwise.
+  permits(user: String, slug: String, action: Action) -> Bool {
+    True
+  }
+
+  /// Decide each action with `policy`, given the user, the resource's slug
+  /// and the action. It is checked on every request, after the resource's
+  /// own `only` list.
+  with_policy(policy: fn(String, String, Action) -> Bool) -> Admin {
+    _Governed(path, title, resources, policy, audit_sink())
+  }
+
+  /// Send completed operations to storage as well as Loggit.
+  with_audit(record: fn(AuditEvent) -> Result(Nil, String)) -> Admin {
+    _Governed(path, title, resources, fn(_, _, _) { True }, Some(record))
+  }
+
+  audit_sink() -> Option(fn(AuditEvent) -> Result(Nil, String)) {
+    None
+  }
+}
+
+class _Governed is Admin {
+  let policy: fn(String, String, Action) -> Bool
+  let sink: Option(fn(AuditEvent) -> Result(Nil, String))
+
+  new(
+    path: String,
+    title: String,
+    resources: List(Resource),
+    policy: fn(String, String, Action) -> Bool,
+    sink: Option(fn(AuditEvent) -> Result(Nil, String))
+  ) {
+    super.new(path, title, resources)
+    self.policy = policy
+    self.sink = sink
+  }
+
+  permits(user: String, slug: String, action: Action) -> Bool {
+    policy(user, slug, action)
+  }
+
+  audit_sink() -> Option(fn(AuditEvent) -> Result(Nil, String)) {
+    sink
+  }
+
+  with_policy(next: fn(String, String, Action) -> Bool) -> Admin {
+    _Governed(path, title, resources, next, sink)
+  }
+
+  with_audit(record: fn(AuditEvent) -> Result(Nil, String)) -> Admin {
+    _Governed(path, title, resources, policy, Some(record))
+  }
+}
+
+/// Who may sign in, and the key that signs the cookie.
+class Credentials(user: String, password: String, key: String)
+
+// --- mounting ---------------------------------------------------------------
+
+/// Add the panel's routes to an app when `ADMIN_PASSWORD` is set, and
+/// return the app unchanged otherwise.
+mount(application: app.Application, panel: Admin) -> app.Application {
+  mount_with_tools(application, panel, [])
+}
+
+/// Mount application routes behind the same sign-in as the admin panel.
+mount_with_tools(
+  application: app.Application,
+  panel: Admin,
+  tools: List(app.Route)
+) -> app.Application {
+  match credentials(application.environment) {
+    Ok(found) -> _mount_with(application, panel, found, tools)
+    Error(reason) -> {
+      loggit.log(
+        loggit.Level.Info,
+        "The admin panel at " + panel.path + " is off: " + reason,
+        [#("path", panel.path)]
+      )
+      application
+    }
+  }
+}
+
+/// The credentials from `ADMIN_USER`, `ADMIN_PASSWORD` and
+/// `SECRET_KEY_BASE`, or why the panel stays off.
+credentials(environment: app.Environment) -> Result(Credentials, String) {
+  let user = match config.env("ADMIN_USER") {
+    Some(found) -> found
+    None -> "admin"
+  }
+  let password = match config.env("ADMIN_PASSWORD") {
+    None -> Error("set ADMIN_PASSWORD to turn it on")
+    Some(found) if string.length(found) < 12 -> Error(
+      "ADMIN_PASSWORD needs at least 12 characters"
+    )
+    Some(found) -> Ok(found)
+  }?
+  let name = match environment {
+    app.Environment.Production -> "production"
+    app.Environment.Test -> "test"
+    app.Environment.Development -> "development"
+  }
+  let key = match config.keys_for(name) {
+    Ok([current, ..]) -> Ok(current)
+    Ok([]) -> Error("no signing key")
+    Error(reason) -> Error(reason)
+  }?
+  Ok(Credentials(user, password, key))
+}
+
+/// `mount` with credentials given directly, as tests do.
+mount_with(
+  application: app.Application,
+  panel: Admin,
+  credentials: Credentials
+) -> app.Application {
+  _mount_with(application, panel, credentials, [])
+}
+
+_mount_with(
+  application: app.Application,
+  panel: Admin,
+  credentials: Credentials,
+  tools: List(app.Route)
+) -> app.Application {
+  let mounted = app.Application(
+    list.concat(
+      routes_with_tools(panel, credentials, application.environment, tools),
+      application.routes
+    ),
+    application.middleware,
+    application.workers,
+    application.environment,
+    application.welcome_page
+  )
+  match application.html_errors() {
+    True -> mounted
+    False -> mounted.as_api()
+  }
+}
+
+class _Panel(admin: Admin, user: String, password: String)
+
+/// The panel's routes, for apps that assemble routes themselves, with
+/// development cookies.
+routes(panel: Admin, credentials: Credentials) -> List(app.Route) {
+  routes_in(panel, credentials, app.Environment.Development)
+}
+
+/// The panel's routes for an environment: production signs in with a
+/// `__Host-`, HTTPS-only cookie.
+routes_in(
+  panel: Admin,
+  credentials: Credentials,
+  environment: app.Environment
+) -> List(app.Route) {
+  routes_with_tools(panel, credentials, environment, [])
+}
+
+/// Protect additional routes with admin sign-in. Each tool applies its
+/// own resource permissions inside the authenticated session.
+routes_with_tools(
+  panel: Admin,
+  credentials: Credentials,
+  environment: app.Environment,
+  tools: List(app.Route)
+) -> List(app.Route) {
+  let p = _Panel(panel, credentials.user, credentials.password)
+  // The panel keeps its own server-side sessions, apart from the app's:
+  // signing in gives a new session ID, signing out deletes it, and an hour
+  // without a request or eight hours in all ends it. A new password ends
+  // every sign-in made with the old one.
+  let settings = match environment {
+    app.Environment.Production -> cookiejar.Settings(
+      "__Host-hotspur_admin",
+      3600,
+      True
+    )
+    _ -> cookiejar.Settings("hotspur_admin", 3600, False)
+  }
+  let assert Ok(sessions) = session.server(
+    settings,
+    [credentials.key + ":hotspur_admin:" + credentials.password],
+    session.memory_store()
+  )
+  let layer = sessions.with_lifetime(28800).middleware()
+  let protected = list.map(tools, fn(route: app.Route) {
+    route.with_action(fn(request) {
+      _guard(p, request, fn(_) { route.action(request) })
+    })
+  })
+  list.map(list.concat(protected, _pages(p)), fn(route: app.Route) {
+    route.with_action(fn(request) { layer.call(request, route.action) })
+  })
+}
+
+_pages(p: _Panel) -> List(app.Route) {
+  let base = p.admin.path
+  [
+    app.get(base, fn(request) {
+      _guard(p, request, fn(user) { _dashboard(p, request, user) })
+    }).named(
+      "Admin.dashboard"
+    ),
+    app.get(base + "/login", fn(request) { _login_form(p, request, "", 200) }).named(
+      "Admin.login"
+    ),
+    app.post(base + "/login", fn(request) { _login(p, request) }).named(
+      "Admin.sign_in"
+    ),
+    app.post(base + "/logout", fn(request) { _logout(p, request) }).named(
+      "Admin.sign_out"
+    ),
+    app.get_named(base + "/:resource", fn(request, params) {
+      _with(p, request, params, Action.View, fn(user, resource) {
+        _index(p, request, user, resource)
+      })
+    }).named("Admin.index"),
+    app.get_named(base + "/:resource/new", fn(request, params) {
+      _with(p, request, params, Action.Create, fn(user, resource) {
+        _edit_form(p, request, user, resource, None, [], [], 200)
+      })
+    }).named("Admin.new"),
+    app.post_named(base + "/:resource", fn(request, params) {
+      _with(p, request, params, Action.Create, fn(user, resource) {
+        _save(p, request, user, resource, None)
+      })
+    }).named("Admin.create"),
+    app.get_named(base + "/:resource/import", fn(request, params) {
+      _with(p, request, params, Action.Import, fn(user, resource) {
+        _import_form(p, request, user, resource, "", 200)
+      })
+    }).named("Admin.import"),
+    app.upload_named(base + "/:resource/import", fn(request, params) {
+      _with(p, request, params, Action.Import, fn(user, resource) {
+        _import(p, request, user, resource)
+      })
+    }).named("Admin.run_import"),
+    app.get_named(base + "/:resource/export", fn(request, params) {
+      _with(p, request, params, Action.Export, fn(user, resource) {
+        _export(p, resource, user)
+      })
+    }).named("Admin.export"),
+    app.get_named(base + "/:resource/:id", fn(request, params) {
+      _with_record(p, request, params, Action.View, fn(user, resource, record) {
+        _show(p, request, user, resource, record)
+      })
+    }).named("Admin.show"),
+    app.get_named(base + "/:resource/:id/edit", fn(request, params) {
+      _with_record(
+        p,
+        request,
+        params,
+        Action.Update,
+        fn(user, resource, record) {
+          _edit_form(
+            p,
+            request,
+            user,
+            resource,
+            Some(record),
+            _visible(resource, record.values),
+            [],
+            200
+          )
+        }
+      )
+    }).named("Admin.edit"),
+    app.post_named(base + "/:resource/:id", fn(request, params) {
+      _with_record(
+        p,
+        request,
+        params,
+        Action.Update,
+        fn(user, resource, record) {
+          _save(p, request, user, resource, Some(record))
+        }
+      )
+    }).named("Admin.update"),
+    app.get_named(base + "/:resource/:id/delete", fn(request, params) {
+      _with_record(
+        p,
+        request,
+        params,
+        Action.Delete,
+        fn(user, resource, record) {
+          _delete_form(p, request, user, resource, record)
+        }
+      )
+    }).named("Admin.delete"),
+    app.post_named(base + "/:resource/:id/delete", fn(request, params) {
+      _with_record(
+        p,
+        request,
+        params,
+        Action.Delete,
+        fn(user, resource, record) {
+          _delete(p, request, user, resource, record)
+        }
+      )
+    }).named("Admin.destroy")
+  ]
+}
+
+// --- signing in -------------------------------------------------------------
+
+_user(p: _Panel) -> Option(String) {
+  match auth.user() {
+    Some(user) if user == p.user -> Some(user)
+    _ -> None
+  }
+}
+
+_guard(p: _Panel, request: http.Request, page: fn(String) -> http.Response) -> http.Response {
+  match _user(p) {
+    Some(user) -> page(user)
+    None -> http.redirect(
+      p.admin.path + "/login?next=" + http.percent_encode(request.path)
+    )
+  }
+}
+
+// Both the resource and the panel's policy must allow an action.
+_may(p: _Panel, user: String, resource: Resource, action: Action) -> Bool {
+  resource.permits(action) && p.admin.permits(user, resource.slug, action)
+}
+
+_with(
+  p: _Panel,
+  request: http.Request,
+  params: app.Params,
+  action: Action,
+  page: fn(String, Resource) -> http.Response
+) -> http.Response {
+  _guard(p, request, fn(user) {
+    match params.get("resource") {
+      Some(slug) -> match list.find(p.admin.resources, fn(resource: Resource) {
+        resource.slug == slug
+      }) {
+        Some(resource) -> match _may(p, user, resource, action) {
+          True -> page(user, resource)
+          False -> _forbidden(p, request, user)
+        }
+        None -> _missing(p, request, user)
+      }
+      None -> _missing(p, request, user)
+    }
+  })
+}
+
+_with_record(
+  p: _Panel,
+  request: http.Request,
+  params: app.Params,
+  action: Action,
+  page: fn(String, Resource, Record) -> http.Response
+) -> http.Response {
+  _with(p, request, params, action, fn(user, resource) {
+    match params.get("id") {
+      None -> _missing(p, request, user)
+      Some(id) -> match resource.find(id) {
+        Ok(Some(record)) -> page(user, resource, record)
+        Ok(None) -> _missing(p, request, user)
+        Error(message) -> _failure(p, request, user, message)
+      }
+    }
+  })
+}
+
+// Only a path inside the panel, so a sign-in link cannot send people
+// elsewhere.
+_next(p: _Panel, value: String) -> String {
+  match string.starts_with(value, p.admin.path) && !string.contains(value, "//") && !string.contains(
+    value,
+    "\\"
+  ) {
+    True -> value
+    False -> p.admin.path
+  }
+}
+
+_login(p: _Panel, request: http.Request) -> http.Response {
+  form.submit(request, fn(fields) {
+    match auth.matches(
+      fields.get("user"),
+      fields.get("password"),
+      p.user,
+      p.password
+    ) {
+      True -> {
+        loggit.log(
+          loggit.Level.Info,
+          "Admin sign-in",
+          [#("user", p.user), #("path", p.admin.path)]
+        )
+        match auth.sign_in(p.user) {
+          Ok(Nil) -> http.redirect(_next(p, fields.get("next")))
+          Error(_) -> http.text(500, "Could not start admin session")
+        }
+      }
+      False -> {
+        loggit.log(
+          loggit.Level.Warning,
+          "Admin sign-in failed",
+          [#("path", p.admin.path)]
+        )
+        // Slow guessing down.
+        otp.sleep(400)
+        _login_form(p, request, "That name and password do not match.", 401)
+      }
+    }
+  })
+}
+
+_logout(p: _Panel, request: http.Request) -> http.Response {
+  form.submit(request, fn(_) {
+    // The session is deleted on the server, not only forgotten.
+    auth.sign_out()
+    http.redirect(p.admin.path + "/login")
+  })
+}
+
+_login_form(p: _Panel, request: http.Request, problem: String, status: Int) -> http.Response {
+  let next = match list.key_find(request.query_params(), "next") {
+    Some(found) -> _next(p, found)
+    None -> p.admin.path
+  }
+  _layout(p, request, None, "Sign in", status, fn(token) {
+    _notice_box(problem, True) +
+    "<form method=\"post\" action=\"" + _e(p.admin.path) + "/login\" class=\"card narrow\">" +
+    _csrf(token) +
+    "<input type=\"hidden\" name=\"next\" value=\"" + _e(next) + "\">" +
+    "<label>Name<input name=\"user\" autocomplete=\"username\" required></label>" +
+    "<label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>" +
+    "<p><button class=\"button\">Sign in</button></p></form>"
+  })
+}
+
+// --- pages ------------------------------------------------------------------
+
+_dashboard(p: _Panel, request: http.Request, user: String) -> http.Response {
+  let viewable = list.filter(p.admin.resources, fn(resource: Resource) {
+    _may(p, user, resource, Action.View)
+  })
+  let cards = list.map(viewable, fn(resource: Resource) {
+    let count = match resource.page(Query("", "", False, 0, 1)) {
+      Ok(page) -> int.to_string(page.total) + " records"
+      Error(_) -> "Unavailable"
+    }
+    "<a class=\"card tile\" href=\"" + _e(_resource_path(p, resource)) + "\"><strong>" + _e(
+      resource.label
+    ) + "</strong><span class=\"quiet\">" + count + "</span></a>"
+  })
+  _layout(p, request, Some(user), p.admin.title, 200, fn(_) {
+    match cards {
+      [] -> "<p class=\"lede\">No resources are registered. Pass them to <code>backoffice.Admin</code>.</p>"
+      _ -> "<div class=\"tiles\">" + string.join(cards, "") + "</div>"
+    }
+  })
+}
+
+_per_page() -> Int {
+  25
+}
+
+_index(p: _Panel, request: http.Request, user: String, resource: Resource) -> http.Response {
+  let params = request.query_params()
+  let search = _param(params, "q")
+  let listed = list.filter(resource.fields, fn(found: Field) {
+    found.listed && !found.redacted
+  })
+  let may = fn(action) { _may(p, user, resource, action) }
+  let sort = match list.find(listed, fn(found: Field) {
+    found.name == _param(params, "sort")
+  }) {
+    Some(found) -> found.name
+    None -> ""
+  }
+  let descending = _param(params, "dir") == "desc"
+  let number = match int.parse(_param(params, "page")) {
+    Ok(found) if found > 1 -> found
+    _ -> 1
+  }
+  let query = Query(
+    search,
+    sort,
+    descending,
+    {
+      number - 1
+    } * _per_page(),
+    _per_page()
+  )
+  match resource.page(query) {
+    Error(message) -> _failure(p, request, user, message)
+    Ok(page) -> _layout(p, request, Some(user), resource.label, 200, fn(_) {
+      let base = _resource_path(p, resource)
+      let link = fn(changes: List(#(String, String))) {
+        let pairs = list.filter(
+          [
+            #("q", search),
+            #("sort", sort),
+            #(
+              "dir",
+              match descending {
+                True -> "desc"
+                False -> ""
+              }
+            ),
+            #("page", int.to_string(number))
+          ],
+          fn(pair) { !list.any(changes, fn(change) { change.0 == pair.0 }) }
+        )
+        let all = list.filter(list.concat(pairs, changes), fn(pair) {
+          pair.1 != "" && pair != #("page", "1")
+        })
+        match all {
+          [] -> base
+          _ -> base + "?" + http.encode_query(all)
+        }
+      }
+      let heads = list.map(listed, fn(found: Field) {
+        let next = match sort == found.name && !descending {
+          True -> "desc"
+          False -> ""
+        }
+        let mark = match sort == found.name {
+          True -> match descending {
+            True -> " ↓"
+            False -> " ↑"
+          }
+          False -> ""
+        }
+        "<th><a href=\"" + _e(
+          link([#("sort", found.name), #("dir", next), #("page", "1")])
+        ) + "\">" + _e(
+          found.label
+        ) + mark + "</a></th>"
+      })
+      let rows = list.map(page.records, fn(record: Record) {
+        let cells = list.map(listed, fn(found: Field) {
+          "<td>" + _e(_shown(found, record.get(found.name), True)) + "</td>"
+        })
+        let path = base + "/" + http.percent_encode(record.id)
+        "<tr>" + string.join(cells, "") + "<td class=\"actions\" data-hotspur-target=\"_top\"><a href=\"" + _e(
+          path
+        ) + "\">View</a>" + match may(Action.Update) {
+          True -> " <a href=\"" + _e(path + "/edit") + "\">Edit</a>"
+          False -> ""
+        } + "</td></tr>"
+      })
+      let last = match int.divide(page.total + _per_page() - 1, _per_page()) {
+        Ok(count) -> int.max(1, count)
+        Error(_) -> 1
+      }
+      _notice_box(_notice(params), False) +
+      "<div class=\"toolbar\"><form method=\"get\" action=\"" + _e(base) + "\" role=\"search\" data-hotspur-target=\"records\"><input type=\"search\" name=\"q\" value=\"" + _e(
+        search
+      ) + "\" placeholder=\"Search " + _e(string.lowercase(resource.label)) + "\" aria-label=\"Search\"><button class=\"button quiet-button\">Search</button></form>" +
+      "<span>" + string.join(
+        list.filter_map(
+          [
+            #(
+              Action.Create,
+              "<a class=\"button\" href=\"" + _e(base) + "/new\">New</a>"
+            ),
+            #(
+              Action.Import,
+              "<a class=\"button quiet-button\" href=\"" + _e(base) + "/import\">Import CSV</a>"
+            ),
+            #(
+              Action.Export,
+              "<a class=\"button quiet-button\" href=\"" + _e(base) + "/export\" data-hotspur=\"false\">Export CSV</a>"
+            )
+          ],
+          fn(pair) {
+            match may(pair.0) {
+              True -> Some(pair.1)
+              False -> None
+            }
+          }
+        ),
+        " "
+      ) + "</span></div>" +
+      // Sorting and paging replace only this part of the page.
+      "<div data-hotspur-region=\"records\" data-hotspur-target=\"records\" data-hotspur-history=\"advance\">" +
+      match page.records {
+        [] -> "<p class=\"lede\">" + match search {
+          "" -> "No records yet."
+          _ -> "Nothing matches “" + _e(search) + "”."
+        } + "</p>"
+        _ -> "<div class=\"table-wrap\"><table class=\"grid records\"><thead><tr>" + string.join(
+          heads,
+          ""
+        ) + "<th><span hidden>Actions</span></th></tr></thead><tbody>" + string.join(
+          rows,
+          ""
+        ) + "</tbody></table></div>"
+      } +
+      "<nav class=\"pages\" aria-label=\"Pages\"><span class=\"quiet\">" + int.to_string(
+        page.total
+      ) + " records · page " + int.to_string(
+        number
+      ) + " of " + int.to_string(last) + "</span>" +
+      match number > 1 {
+        True -> " <a href=\"" + _e(link([#("page", int.to_string(number - 1))])) + "\">Previous</a>"
+        False -> ""
+      } +
+      match number < last {
+        True -> " <a href=\"" + _e(link([#("page", int.to_string(number + 1))])) + "\">Next</a>"
+        False -> ""
+      } +
+      "</nav></div>"
+    })
+  }
+}
+
+_show(
+  p: _Panel,
+  request: http.Request,
+  user: String,
+  resource: Resource,
+  record: Record
+) -> http.Response {
+  let path = _resource_path(p, resource) + "/" + http.percent_encode(record.id)
+  _layout(
+    p,
+    request,
+    Some(user),
+    _singular(resource.label) + " " + record.id,
+    200,
+    fn(_) {
+      let rows = list.map(resource.fields, fn(found: Field) {
+        "<tr><th>" + _e(found.label) + "</th><td class=\"value\">" + _e(
+          match found.redacted {
+            True -> "Hidden"
+            False -> _shown(found, record.get(found.name), False)
+          }
+        ) + "</td></tr>"
+      })
+      _notice_box(_notice(request.query_params()), False) +
+      "<table class=\"grid details\"><tbody>" + string.join(rows, "") + "</tbody></table>" +
+      "<p class=\"toolbar\"><span>" + match _may(
+        p,
+        user,
+        resource,
+        Action.Update
+      ) {
+        True -> "<a class=\"button\" href=\"" + _e(path) + "/edit\">Edit</a> "
+        False -> ""
+      } + match _may(p, user, resource, Action.Delete) {
+        True -> "<a class=\"button danger\" href=\"" + _e(path) + "/delete\">Delete</a>"
+        False -> ""
+      } + "</span><a href=\"" + _e(
+        _resource_path(p, resource)
+      ) + "\">Back to " + _e(
+        string.lowercase(resource.label)
+      ) + "</a></p>"
+    }
+  )
+}
+
+_edit_form(
+  p: _Panel,
+  request: http.Request,
+  user: String,
+  resource: Resource,
+  record: Option(Record),
+  values: List(#(String, String)),
+  problems: List(#(String, String)),
+  status: Int
+) -> http.Response {
+  let #(title, action) = match record {
+    Some(found) -> #(
+      "Edit " + string.lowercase(_singular(resource.label)) + " " + found.id,
+      _resource_path(p, resource) + "/" + http.percent_encode(found.id)
+    )
+    None -> #(
+      "New " + string.lowercase(_singular(resource.label)),
+      _resource_path(p, resource)
+    )
+  }
+  _layout(p, request, Some(user), title, status, fn(token) {
+    let general = match list.key_find(problems, "") {
+      Some(message) -> _notice_box(message, True)
+      None -> match problems {
+        [] -> ""
+        _ -> _notice_box("Check the fields marked below.", True)
+      }
+    }
+    let inputs = resource.fields
+    |> list.filter(fn(found: Field) { found.editable })
+    |> list.map(fn(found: Field) {
+      let value = match list.key_find(values, found.name) {
+        Some(given) -> given
+        None -> ""
+      }
+      _input(found, value, list.key_find(problems, found.name))
+    })
+    general +
+    "<form method=\"post\" action=\"" + _e(action) + "\" class=\"card editor\" novalidate>" + _csrf(
+      token
+    ) +
+    string.join(inputs, "") +
+    "<p><button class=\"button\">Save</button> <a href=\"" + _e(
+      _resource_path(p, resource)
+    ) + "\">Cancel</a></p></form>"
+  })
+}
+
+_input(field: Field, value: String, problem: Option(String)) -> String {
+  let id = "field-" + field.name
+  let required = match field.required && !field.redacted {
+    True -> " required"
+    False -> ""
+  }
+  let described = match problem {
+    Some(_) -> " aria-invalid=\"true\" aria-describedby=\"" + id + "-problem\""
+    None -> ""
+  }
+  let attributes = " id=\"" + _e(id) + "\" name=\"" + _e(field.name) + "\"" + required + described
+  let control = match #(field.redacted, field.kind) {
+    #(True, _) -> "<input type=\"password\" autocomplete=\"new-password\" value=\"\" placeholder=\"Leave empty to keep the current value\"" + attributes + ">"
+    #(_, Kind.LongText) -> "<textarea" + attributes + " rows=\"6\">" + _e(value) + "</textarea>"
+    #(_, Kind.Boolean) -> "<input type=\"checkbox\" value=\"true\"" + attributes + match value {
+      "true" -> " checked"
+      _ -> ""
+    } + ">"
+    #(_, Kind.Choice) -> "<select" + attributes + "><option value=\"\"></option>" + string.join(
+      list.map(field.choices, fn(option) {
+        "<option" + match option == value {
+          True -> " selected"
+          False -> ""
+        } + ">" + _e(option) + "</option>"
+      }),
+      ""
+    ) + "</select>"
+    #(_, kind) -> "<input type=\"" + _input_type(kind) + "\" value=\"" + _e(
+      value
+    ) + "\"" + attributes + match kind {
+      Kind.Decimal -> " step=\"any\""
+      _ -> ""
+    } + ">"
+  }
+  let message = match problem {
+    Some(text) -> "<span class=\"problem\" id=\"" + _e(id) + "-problem\">" + _e(
+      text
+    ) + "</span>"
+    None -> ""
+  }
+  "<label for=\"" + _e(id) + "\" class=\"field\"><span>" + _e(field.label) + match field.required {
+    True -> " <abbr title=\"required\">*</abbr>"
+    False -> ""
+  } + "</span>" + control + message + "</label>"
+}
+
+_input_type(kind: Kind) -> String {
+  match kind {
+    Kind.Integer | Kind.Decimal -> "number"
+    Kind.Date -> "date"
+    Kind.DateTime -> "datetime-local"
+    Kind.Email -> "email"
+    Kind.Url -> "url"
+    _ -> "text"
+  }
+}
+
+_save(
+  p: _Panel,
+  request: http.Request,
+  user: String,
+  resource: Resource,
+  record: Option(Record)
+) -> http.Response {
+  form.submit(request, fn(fields) {
+    let values = resource.fields
+    |> list.filter(fn(found: Field) {
+      // Left empty, a sensitive field keeps its stored value.
+      found.editable && !{
+        found.redacted && record != None && fields.get(found.name) == ""
+      }
+    })
+    |> list.map(fn(found: Field) {
+      let given = fields.get(found.name)
+      #(found.name, match found.kind {
+        Kind.Boolean -> match given {
+          "true" -> "true"
+          _ -> "false"
+        }
+        Kind.Text | Kind.LongText -> given
+        _ -> string.trim(given)
+      })
+    })
+    let saved = match validate(resource.fields, values) {
+      [] -> match record {
+        Some(found) -> resource.update(found.id, values)
+        None -> resource.create(values)
+      }
+      problems -> Error(problems)
+    }
+    match saved {
+      Ok(found) -> {
+        _audit(
+          p,
+          user,
+          match record {
+            Some(_) -> "updated"
+            None -> "created"
+          },
+          resource,
+          found.id
+        )
+        http.redirect(
+          _resource_path(p, resource) + "/" + http.percent_encode(found.id) + "?notice=saved"
+        )
+      }
+      Error(problems) -> _edit_form(
+        p,
+        request,
+        user,
+        resource,
+        record,
+        values,
+        problems,
+        422
+      )
+    }
+  })
+}
+
+_delete_form(
+  p: _Panel,
+  request: http.Request,
+  user: String,
+  resource: Resource,
+  record: Record
+) -> http.Response {
+  let path = _resource_path(p, resource) + "/" + http.percent_encode(record.id)
+  _layout(
+    p,
+    request,
+    Some(user),
+    "Delete " + string.lowercase(_singular(resource.label)) + " " + record.id,
+    200,
+    fn(token) {
+      "<form method=\"post\" action=\"" + _e(path) + "/delete\" class=\"card\">" + _csrf(
+        token
+      ) +
+      "<p class=\"lede\">This removes the record for good.</p><p><button class=\"button danger\">Delete</button> <a href=\"" + _e(
+        path
+      ) + "\">Keep it</a></p></form>"
+    }
+  )
+}
+
+_delete(
+  p: _Panel,
+  request: http.Request,
+  user: String,
+  resource: Resource,
+  record: Record
+) -> http.Response {
+  form.submit(request, fn(_) {
+    match resource.delete(record.id) {
+      Ok(Nil) -> {
+        _audit(p, user, "deleted", resource, record.id)
+        http.redirect(_resource_path(p, resource) + "?notice=deleted")
+      }
+      Error(message) -> _failure(p, request, user, message)
+    }
+  })
+}
+
+// --- checking values --------------------------------------------------------
+
+/// Check submitted values against their fields' kinds and requirements.
+/// Apps check their own rules in `create` and `update`.
+validate(fields: List(Field), values: List(#(String, String))) -> List(
+  #(String, String)
+) {
+  list.filter_map(fields, fn(found: Field) {
+    let given = list.key_find(values, found.name)
+    let value = match given {
+      Some(text) -> text
+      None -> ""
+    }
+    match found.editable && !{
+      found.redacted && given == None
+    } {
+      False -> None
+      True -> match value {
+        "" -> match found.required && found.kind != Kind.Boolean {
+          True -> Some(#(found.name, "can't be empty"))
+          False -> None
+        }
+        _ -> match _problem(found, value) {
+          Some(message) -> Some(#(found.name, message))
+          None -> None
+        }
+      }
+    }
+  })
+}
+
+_problem(field: Field, value: String) -> Option(String) {
+  match field.kind {
+    Kind.Integer -> match int.parse(value) {
+      Ok(_) -> None
+      Error(_) -> Some("must be a whole number")
+    }
+    Kind.Decimal -> match #(float.parse(value), int.parse(value)) {
+      #(Error(_), Error(_)) -> Some("must be a number")
+      _ -> None
+    }
+    Kind.Boolean -> match value {
+      "true" | "false" -> None
+      _ -> Some("must be true or false")
+    }
+    Kind.Date -> match _date(value) {
+      True -> None
+      False -> Some("must be a date, as in 2026-12-01")
+    }
+    Kind.DateTime -> match string.split_once(
+      string.replace(value, " ", "T"),
+      "T"
+    ) {
+      Some(#(day, time)) if string.length(time) >= 5 -> match _date(day) {
+        True -> None
+        False -> Some("must be a date and time, as in 2026-12-01T09:30")
+      }
+      _ -> Some("must be a date and time, as in 2026-12-01T09:30")
+    }
+    Kind.Email -> match string.split_once(value, "@") {
+      Some(#(name, domain)) if name != "" && string.contains(domain, ".") -> None
+      _ -> Some("must be an email address")
+    }
+    Kind.Url -> match string.starts_with(value, "https://") || string.starts_with(
+      value,
+      "http://"
+    ) {
+      True -> None
+      False -> Some("must start with https:// or http://")
+    }
+    Kind.Choice -> match list.contains(field.choices, value) {
+      True -> None
+      False -> Some("must be one of " + string.join(field.choices, ", "))
+    }
+    _ -> None
+  }
+}
+
+_date(value: String) -> Bool {
+  match string.split(value, "-") {
+    [year, month, day] -> string.length(year) == 4 && string.length(month) == 2 && string.length(
+      day
+    ) == 2 && match #(int.parse(year), int.parse(month), int.parse(day)) {
+      #(Ok(_), Ok(m), Ok(d)) -> m >= 1 && m <= 12 && d >= 1 && d <= 31
+      _ -> False
+    }
+    _ -> False
+  }
+}
+
+// --- CSV --------------------------------------------------------------------
+
+// Enough for a spreadsheet's worth, and few enough to check before writing.
+_max_rows() -> Int {
+  10000
+}
+
+_import_form(
+  p: _Panel,
+  request: http.Request,
+  user: String,
+  resource: Resource,
+  report: String,
+  status: Int
+) -> http.Response {
+  let columns = resource.fields
+  |> list.filter(fn(found: Field) { found.editable })
+  |> list.map(fn(found: Field) { "<code>" + _e(found.name) + "</code>" })
+  _layout(
+    p,
+    request,
+    Some(user),
+    "Import " + string.lowercase(resource.label),
+    status,
+    fn(token) {
+      report +
+      "<form method=\"post\" action=\"" + _e(_resource_path(p, resource)) + "/import\" enctype=\"multipart/form-data\" class=\"card editor\">" + _csrf(
+        token
+      ) +
+      "<p>A CSV file with a header row. Columns: <code>id</code> (to update a record) and " + string.join(
+        columns,
+        ", "
+      ) + ". Columns may also use the labels. Commas, semicolons and tabs all work.</p>" +
+      "<label class=\"field\"><span>File</span><input type=\"file\" name=\"file\" accept=\".csv,.tsv,text/csv\" required></label>" +
+      "<label class=\"check\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\" checked> Check only; change nothing</label>" +
+      "<p><button class=\"button\">Import</button> <a href=\"" + _e(
+        _resource_path(p, resource)
+      ) + "\">Cancel</a></p></form>"
+    }
+  )
+}
+
+class _Change(line: Int, id: Option(String), values: List(#(String, String)))
+
+_import(p: _Panel, request: http.Request, user: String, resource: Resource) -> http.Response {
+  form.submit(request, fn(fields) {
+    let dry = fields.get("dry_run") == "true"
+    let outcome = match upload.file(request, "file") {
+      None -> Error(["Choose a CSV file to import."])
+      Some(found) -> match file.read_bytes(found.path) {
+        Error(_) -> Error(["The file could not be read."])
+        Ok(bytes) -> _plan(resource, bytes)
+      }
+    }
+    let report = match outcome {
+      Error(problems) -> Error(problems)
+      Ok(changes) -> match dry {
+        True -> Ok(_counts(changes, "would be"))
+        False -> {
+          let failures = list.filter_map(changes, fn(change: _Change) {
+            let written = match change.id {
+              Some(id) -> resource.update(id, change.values)
+              None -> resource.create(change.values)
+            }
+            match written {
+              Ok(found) -> {
+                let action = match change.id {
+                  Some(_) -> "updated"
+                  None -> "created"
+                }
+                _audit(p, user, action, resource, found.id)
+                None
+              }
+              Error(problems) -> Some(_line_problem(change.line, problems))
+            }
+          })
+          match failures {
+            [] -> Ok(_counts(changes, "were"))
+            _ -> Error(
+              [
+                _counts(changes, "were attempted") + " These rows failed:",
+                ..failures
+              ]
+            )
+          }
+        }
+      }
+    }
+    let #(html, status) = match report {
+      Ok(text) -> #(_notice_box(text, False), 200)
+      Error(problems) -> #(
+        "<div class=\"notice bad\" role=\"alert\"><ul>" + string.join(
+          list.map(list.take(problems, 21), fn(problem) {
+            "<li>" + _e(problem) + "</li>"
+          }),
+          ""
+        ) + "</ul></div>",
+        422
+      )
+    }
+    _import_form(p, request, user, resource, html, status)
+  })
+}
+
+_counts(changes: List(_Change), verb: String) -> String {
+  let updated = list.length(list.filter(changes, fn(change: _Change) {
+    change.id != None
+  }))
+  let created = list.length(changes) - updated
+  int.to_string(created) + " new and " + int.to_string(updated) + " updated records " + verb + " imported."
+}
+
+_line_problem(line: Int, problems: List(#(String, String))) -> String {
+  "Row " + int.to_string(line) + ": " + string.join(
+    list.map(problems, fn(problem) {
+      match problem.0 {
+        "" -> problem.1
+        name -> name + " " + problem.1
+      }
+    }),
+    "; "
+  )
+}
+
+// Read and check every row before anything is written.
+_plan(resource: Resource, bytes: BitArray) -> Result(
+  List(_Change),
+  List(String)
+) {
+  let table = match comma.read_table_bytes(bytes, _dialect(bytes)) {
+    Ok(found) -> Ok(found)
+    Error(problem) -> Error([problem.describe()])
+  }?
+  let editable = list.filter(resource.fields, fn(found: Field) {
+    found.editable
+  })
+  let columns = list.map(table.header, fn(name) {
+    let wanted = string.lowercase(string.trim(name))
+    match wanted {
+      "id" -> Ok(None)
+      _ -> match list.find(editable, fn(found: Field) {
+        string.lowercase(found.name) == wanted || string.lowercase(found.label) == wanted
+      }) {
+        Some(found) -> Ok(Some(found))
+        None -> Error("Unknown column “" + name + "”.")
+      }
+    }
+  })
+  let unknown = list.filter_map(columns, fn(column) {
+    match column {
+      Error(message) -> Some(message)
+      Ok(_) -> None
+    }
+  })
+  let _ = match unknown {
+    [] -> Ok(Nil)
+    _ -> Error(unknown)
+  }?
+  let _ = match list.length(table.rows) > _max_rows() {
+    True -> Error(
+      [
+        "The file has more than " + int.to_string(_max_rows()) + " rows. Split it and import each part."
+      ]
+    )
+    False -> Ok(Nil)
+  }?
+  let planned = list.index_map(table.rows, fn(row, index) {
+    // The header is line 1.
+    let line = index + 2
+    let pairs = list.zip(columns, row)
+    let id = list.find_map(pairs, fn(pair) {
+      match pair {
+        #(Ok(None), value) if string.trim(value) != "" -> Some(
+          string.trim(value)
+        )
+        _ -> None
+      }
+    })
+    let given = list.filter_map(pairs, fn(pair) {
+      match pair {
+        #(Ok(Some(found)), value) -> Some(
+          #(found.name, _imported(found, value))
+        )
+        _ -> None
+      }
+    })
+    let base = match id {
+      None -> Ok([])
+      Some(existing) -> match resource.find(existing) {
+        Ok(Some(record)) -> Ok(record.values)
+        Ok(None) -> Error(
+          "Row " + int.to_string(line) + ": no record has id " + existing + "."
+        )
+        Error(message) -> Error("Row " + int.to_string(line) + ": " + message)
+      }
+    }
+    match base {
+      Error(message) -> Error(message)
+      Ok(current) -> {
+        let values = list.map(editable, fn(found: Field) {
+          match list.key_find(given, found.name) {
+            Some(value) -> #(found.name, value)
+            None -> #(found.name, match list.key_find(current, found.name) {
+              Some(value) -> value
+              None -> match found.kind {
+                Kind.Boolean -> "false"
+                _ -> ""
+              }
+            })
+          }
+        })
+        match validate(resource.fields, values) {
+          [] -> Ok(_Change(line, id, values))
+          problems -> Error(_line_problem(line, problems))
+        }
+      }
+    }
+  })
+  let problems = list.filter_map(planned, fn(item) {
+    match item {
+      Error(message) -> Some(message)
+      Ok(_) -> None
+    }
+  })
+  match problems {
+    [] -> Ok(list.filter_map(planned, fn(item) {
+      match item {
+        Ok(change) -> Some(change)
+        Error(_) -> None
+      }
+    }))
+    _ -> Error(
+      ["Nothing was imported. Fix these rows and try again:", ..problems]
+    )
+  }
+}
+
+// Spreadsheets write yes, 1 or TRUE as often as true.
+_imported(field: Field, value: String) -> String {
+  match field.kind {
+    Kind.Boolean -> match string.lowercase(string.trim(value)) {
+      "true" | "yes" | "1" | "y" -> "true"
+      "false" | "no" | "0" | "n" | "" -> "false"
+      _ -> value
+    }
+    Kind.Text | Kind.LongText -> value
+    _ -> string.trim(value)
+  }
+}
+
+// The separator used most in the header line.
+_dialect(bytes: BitArray) -> comma.Dialect {
+  let header = match bit_array.to_string(bytes) {
+    Ok(text) -> match string.split_once(text, "\n") {
+      Some(#(first, _)) -> first
+      None -> text
+    }
+    Error(_) -> ""
+  }
+  let count = fn(separator) { list.length(string.split(header, separator)) }
+  match #(count(","), count(";"), count("\t")) {
+    #(commas, semicolons, tabs) if semicolons > commas && semicolons >= tabs -> comma.semicolon()
+    #(commas, _, tabs) if tabs > commas -> comma.tab()
+    _ -> comma.standard()
+  }
+}
+
+_export(p: _Panel, resource: Resource, user: String) -> http.Response {
+  match _all(resource, 0, []) {
+    Error(message) -> http.text(500, message)
+    Ok(records) -> {
+      // The id leads, once, so the file can be imported again as updates.
+      let own_id = list.any(resource.fields, fn(found: Field) {
+        found.name == "id"
+      })
+      let exported = list.filter(resource.fields, fn(found: Field) {
+        !found.redacted
+      })
+      let names = list.map(exported, fn(found: Field) { found.name })
+      let header = match own_id {
+        True -> names
+        False -> ["id", ..names]
+      }
+      let rows = list.map(records, fn(record: Record) {
+        let values = list.map(exported, fn(found: Field) {
+          comma.neutralise(record.get(found.name))
+        })
+        match own_id {
+          True -> values
+          False -> [comma.neutralise(record.id), ..values]
+        }
+      })
+      _audit(p, user, "exported", resource, "")
+      http.response(200).with_body(
+        bit_array.from_string(comma.encode([header, ..rows]))
+      ).with_header("content-type", "text/csv; charset=utf-8").with_header(
+        "content-disposition",
+        "attachment; filename=\"" + resource.slug + ".csv\""
+      ).with_header("cache-control", "no-store")
+    }
+  }
+}
+
+_all(resource: Resource, offset: Int, done: List(List(Record))) -> Result(
+  List(Record),
+  String
+) {
+  let page = resource.page(Query("", "", False, offset, 500))?
+  let done = [page.records, ..done]
+  match page.records == [] || offset + 500 >= page.total {
+    True -> Ok(list.flatten(list.reverse(done)))
+    False -> _all(resource, offset + 500, done)
+  }
+}
+
+// --- shared pieces ----------------------------------------------------------
+
+_audit(p: _Panel, user: String, action: String, resource: Resource, id: String) -> Nil {
+  let request_id = diagnostics.request_id()
+  let event = AuditEvent(user, action, resource.slug, id, request_id)
+  loggit.log(
+    loggit.Level.Info,
+    "Admin " + user + " " + action + " " + resource.slug + match id {
+      "" -> ""
+      _ -> " " + id
+    },
+    [
+      #("user", user),
+      #("action", action),
+      #("resource", resource.slug),
+      #("id", id),
+      #("request_id", request_id)
+    ]
+  )
+  match p.admin.audit_sink() {
+    Some(record) -> match record(event) {
+      Ok(Nil) -> Nil
+      Error(reason) -> loggit.log(
+        loggit.Level.Error,
+        "Could not store admin audit event",
+        [
+          #("request_id", request_id),
+          #("reason", reason)
+        ]
+      )
+    }
+    None -> Nil
+  }
+}
+
+_param(params: List(#(String, String)), name: String) -> String {
+  match list.key_find(params, name) {
+    Some(found) -> found
+    None -> ""
+  }
+}
+
+// Fixed messages only: a link cannot make the panel say something else.
+_notice(params: List(#(String, String))) -> String {
+  match _param(params, "notice") {
+    "saved" -> "Saved."
+    "deleted" -> "Deleted."
+    _ -> ""
+  }
+}
+
+_notice_box(text: String, bad: Bool) -> String {
+  match #(text, bad) {
+    #("", _) -> ""
+    #(_, True) -> "<p class=\"notice bad\" role=\"alert\">" + _e(text) + "</p>"
+    #(_, False) -> "<p class=\"notice\" role=\"status\">" + _e(text) + "</p>"
+  }
+}
+
+_shown(field: Field, value: String, short: Bool) -> String {
+  let value = match #(field.kind, value) {
+    #(Kind.Boolean, "true") -> "Yes"
+    #(Kind.Boolean, "false") -> "No"
+    _ -> value
+  }
+  match short && string.length(value) > 80 {
+    True -> string.slice(value, 0, 79) + "…"
+    False -> value
+  }
+}
+
+// "Reports" names the list; one record is a "Report".
+_singular(label: String) -> String {
+  match #(
+    string.ends_with(label, "ies"),
+    string.ends_with(label, "ss"),
+    string.ends_with(label, "s")
+  ) {
+    #(True, _, _) -> string.drop_end(label, 3) + "y"
+    #(_, True, _) -> label
+    #(_, _, True) -> string.drop_end(label, 1)
+    _ -> label
+  }
+}
+
+_resource_path(p: _Panel, resource: Resource) -> String {
+  p.admin.path + "/" + resource.slug
+}
+
+_csrf(token: String) -> String {
+  "<input type=\"hidden\" name=\"_csrf\" value=\"" + _e(token) + "\">"
+}
+
+_forbidden(p: _Panel, request: http.Request, user: String) -> http.Response {
+  _layout(p, request, Some(user), "Not allowed", 403, fn(_) {
+    "<p class=\"lede\">You can't do that here. <a href=\"" + _e(p.admin.path) + "\">Back to the panel</a></p>"
+  })
+}
+
+// A record's values with sensitive ones blanked, for edit forms.
+_visible(resource: Resource, values: List(#(String, String))) -> List(
+  #(String, String)
+) {
+  list.map(values, fn(pair) {
+    match list.find(resource.fields, fn(found: Field) {
+      found.name == pair.0 && found.redacted
+    }) {
+      Some(_) -> #(pair.0, "")
+      None -> pair
+    }
+  })
+}
+
+_missing(p: _Panel, request: http.Request, user: String) -> http.Response {
+  _layout(p, request, Some(user), "Not found", 404, fn(_) {
+    "<p class=\"lede\">There is nothing here. <a href=\"" + _e(p.admin.path) + "\">Back to the panel</a></p>"
+  })
+}
+
+_failure(p: _Panel, request: http.Request, user: String, message: String) -> http.Response {
+  loggit.log(loggit.Level.Error, "Admin panel failure", [#("detail", message)])
+  _layout(p, request, Some(user), "Something went wrong", 500, fn(_) {
+    _notice_box(message, True)
+  })
+}
+
+_layout(
+  p: _Panel,
+  request: http.Request,
+  user: Option(String),
+  title: String,
+  status: Int,
+  content: fn(String) -> String
+) -> http.Response {
+  let token = form.token(request)
+  let sidebar = match user {
+    None -> ""
+    Some(name) -> "<nav class=\"side\" aria-label=\"Resources\"><a href=\"" + _e(
+      p.admin.path
+    ) + "\">Overview</a>" + string.join(
+      p.admin.resources
+      |> list.filter(fn(resource: Resource) {
+        _may(p, name, resource, Action.View)
+      })
+      |> list.map(fn(resource: Resource) {
+        let path = _resource_path(p, resource)
+        let current = match request.path == path || string.starts_with(
+          request.path,
+          path + "/"
+        ) {
+          True -> " aria-current=\"page\""
+          False -> ""
+        }
+        "<a href=\"" + _e(path) + "\"" + current + ">" + _e(resource.label) + "</a>"
+      }),
+      ""
+    ) + "<form method=\"post\" action=\"" + _e(p.admin.path) + "/logout\">" + _csrf(
+      token
+    ) + "<button class=\"link\">Sign out " + _e(
+      name
+    ) + "</button></form></nav>"
+  }
+  let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><link rel=\"icon\" href=\"data:,\"><title>" + _e(
+    title
+  ) + " · " + _e(p.admin.title) + "</title>" + navigation.script_tag() + "<style>" + theme.css() + _css() + "</style></head><body><header class=\"top\"><div><small>" + _e(
+    p.admin.title
+  ) + "</small><h1>" + _e(title) + "</h1></div></header><div class=\"admin\">" + sidebar + "<main class=\"sheet\">" + content(
+    token
+  ) + "</main></div></body></html>"
+  form.protect(request, http.html(status, html), token).with_header(
+    "x-frame-options",
+    "DENY"
+  ).with_header("referrer-policy", "same-origin")
+}
+
+_css() -> String {
+  ".admin{display:flex;align-items:flex-start}\n" +
+  // The sidebar marks the current page with a thin accent rule, as a
+  // documentation index does.
+  ".side{display:flex;flex-direction:column;gap:.1rem;min-width:13rem;padding:1.75rem 0 1.5rem clamp(1rem,4vw,2.5rem);font-size:.92rem}\n" +
+  ".side a{padding:.3rem .75rem;border-left:1px solid var(--line);text-decoration:none;color:var(--body)}\n" +
+  ".side a:hover{color:var(--ink);border-left-color:var(--line-strong)}.side a[aria-current]{color:var(--accent-ink);border-left-color:var(--accent)}\n" +
+  ".side form{margin-top:1rem}.link{background:none;border:0;padding:.35rem .6rem;color:var(--muted);font:inherit;cursor:pointer;text-decoration:underline}\n" +
+  ".admin .sheet{flex:1;min-width:0}\n" +
+  ".tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(14rem,1fr));gap:.75rem}\n" +
+  ".tile{display:flex;flex-direction:column;gap:.2rem;padding:1rem 1.1rem;text-decoration:none;transition:border-color .15s ease}.tile:hover{border-color:var(--line-strong)}.tile strong{font-weight:500}\n" +
+  ".toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.75rem;margin:0 0 1rem}\n" +
+  ".toolbar form{display:flex;gap:.5rem}\n" +
+  "input,textarea,select{padding:.5rem .65rem;border:1px solid var(--line-strong);border-radius:4px;background:var(--card);color:var(--ink);font:inherit;font-size:.92rem}\n" +
+  ".field{display:flex;flex-direction:column;gap:.35rem;margin:1rem 0}.field>span{font-weight:500;color:var(--ink);font-size:.88rem}\n" +
+  ".check{display:flex;gap:.5rem;align-items:center;margin:.9rem 0}\n" +
+  ".editor{padding:1rem 1.25rem}.narrow{max-width:24rem;padding:1rem 1.25rem}.narrow label{display:flex;flex-direction:column;gap:.3rem;margin:.8rem 0}\n" +
+  ".problem{font-size:.9rem}\n" +
+  ".notice{padding:.6rem .9rem;border:1px solid var(--line);border-left:2px solid var(--post);border-radius:4px;background:var(--card);font-size:.92rem}\n" +
+  ".notice.bad{border-left-color:var(--delete)}.notice ul{margin:0;padding-left:1.2rem}\n" +
+  // The shared .grid lets text break between any letters, which squeezes
+  // a wide table into one-letter columns. Here words stay whole and the
+  // table scrolls sideways instead.
+  ".table-wrap{overflow-x:auto;margin:0 0 .5rem}\n" +
+  ".admin .grid th{white-space:nowrap}\n" +
+  ".admin .grid td{overflow-wrap:break-word;word-break:normal}\n" +
+  ".records td{max-width:28rem}.records td:first-child{font-weight:400}\n" +
+  ".actions{white-space:nowrap;text-align:right!important}.actions a{margin-left:.5rem}\n" +
+  ".field input[type=checkbox]{align-self:flex-start;width:1.15rem;height:1.15rem;margin:.2rem 0}\n" +
+  ".details th{width:30%}.value{white-space:pre-wrap}\n" +
+  ".pages{display:flex;gap:1rem;margin-top:1rem}\n" +
+  ".quiet-button{background:transparent;color:var(--ink);border-color:var(--line-strong)}.quiet-button:hover{background:var(--card);color:var(--ink);border-color:var(--ink)}\n" +
+  ".danger{background:var(--delete);border-color:var(--delete);color:#fff}.danger:hover{background:#8c1d17;border-color:#8c1d17}\n" +
+  "@media (max-width:48rem){.admin{flex-direction:column}.side{flex-direction:row;flex-wrap:wrap;align-items:center;padding-bottom:0}.side form{margin:0}}\n"
+}
+
+_e(text: String) -> String {
+  text
+  |> string.replace("&", "&amp;")
+  |> string.replace("<", "&lt;")
+  |> string.replace(">", "&gt;")
+  |> string.replace("\"", "&quot;")
+  |> string.replace("'", "&#39;")
+}

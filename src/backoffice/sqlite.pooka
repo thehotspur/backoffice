@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Admin resources for SQLite tables.
+////
+//// `table(db, "posts")` reads the table's columns once, when the app
+//// starts, and gives the panel everything it needs: fields with kinds
+//// worked out from the column types and names, search across text
+//// columns, sorting, paging and parameterised writes.
+////
+//// | Column | Field |
+//// | --- | --- |
+//// | `INTEGER` primary key | the record's id, read-only |
+//// | `INTEGER`, `INT` | whole number |
+//// | `REAL`, `NUMERIC`, `DECIMAL` | number |
+//// | `BOOLEAN` (0 or 1) | checkbox |
+//// | `DATE` | date |
+//// | `DATETIME`, `TIMESTAMP` | date and time |
+//// | `TEXT` named like `email` or `url` | email address or link |
+//// | `TEXT` named like `body` or `description` | long text |
+//// | `created_at`, `updated_at` | read-only |
+//// | `password`, `token`, `secret`, `api_key`, `…_hash`, `…_token` | sensitive: never shown, searched or exported |
+////
+//// A `NOT NULL` column without a default is required. Change anything
+//// with `Resource.configure`, or remove a column with `without`.
+
+module sqlite
+
+import backoffice.{AuditEvent, Field, Kind, Page, Query, Record, Resource}
+import plurally
+import pooka/float
+import pooka/int
+import pooka/list
+import pooka/string
+import sqliter
+import sqliter/error
+import sqliter/row.{Row}
+import sqliter/value
+
+class _Column(
+  name: String,
+  declared: String,
+  required: Bool,
+  key: Bool,
+  not_null: Bool
+)
+
+class _Table(
+  db: sqliter.Session,
+  name: String,
+  key: String,
+  columns: List(_Column),
+  fields: List(Field)
+)
+
+/// A resource for every column of `name`. If the table cannot be read,
+/// the panel shows why on the resource's pages.
+table(db: sqliter.Session, name: String) -> Resource {
+  match _columns(db, name) {
+    Error(message) -> _broken(name, message)
+    Ok(columns) -> {
+      let keys = list.filter(columns, fn(column: _Column) { column.key })
+      let key = match keys {
+        [single] -> single.name
+        _ -> "rowid"
+      }
+      let fields = _fields(columns, key)
+      let t = _Table(db, name, key, columns, fields)
+      Resource(
+        name,
+        plurally.label(name),
+        fields,
+        fn(query) { _page(t, query) },
+        fn(id) { _find(t, id) },
+        fn(values) { _create(t, values) },
+        fn(id, values) { _update(t, id, values) },
+        fn(id) { _delete(t, id) },
+        backoffice.every_action()
+      )
+    }
+  }
+}
+
+_broken(name: String, message: String) -> Resource {
+  let problem = "The table " + name + " could not be read: " + message
+  Resource(
+    name,
+    plurally.label(name),
+    [],
+    fn(_) { Error(problem) },
+    fn(_) { Error(problem) },
+    fn(_) { Error([#("", problem)]) },
+    fn(_, _) { Error([#("", problem)]) },
+    fn(_) { Error(problem) },
+    backoffice.every_action()
+  )
+}
+
+_columns(db: sqliter.Session, name: String) -> Result(List(_Column), String) {
+  let rows = _run(
+    sqliter.query(db, "PRAGMA table_info(" + _quote(name) + ")", value.none())
+  )?
+  match rows {
+    [] -> Error("it has no columns, or does not exist")
+    _ -> Ok(list.map(rows, fn(found: Row) {
+      let declared = string.uppercase(_text(found, "type"))
+      let not_null = _text(found, "notnull") == "1"
+      let has_default = _text(found, "dflt_value") != ""
+      let key = _text(found, "pk") == "1"
+      _Column(
+        _text(found, "name"),
+        declared,
+        not_null && !has_default && !key,
+        key,
+        not_null
+      )
+    }))
+  }
+}
+
+_fields(columns: List(_Column), key: String) -> List(Field) {
+  let fields = list.map(columns, fn(column: _Column) {
+    let kind = _kind(column)
+    let base = backoffice.field(column.name, kind)
+    let base = match column.required {
+      True -> base.mandatory()
+      False -> base
+    }
+    let generated = column.name == "created_at" || column.name == "updated_at"
+    let base = match column.name == key && kind == Kind.Integer || generated {
+      True -> base.read_only()
+      False -> base
+    }
+    match _secret(column.name) {
+      True -> base.sensitive()
+      False -> base
+    }
+  })
+  // Long text and anything past the sixth column stay on the record's
+  // own page.
+  list.index_map(fields, fn(found: Field, index) {
+    match index < 6 && found.kind != Kind.LongText {
+      True -> found
+      False -> found.unlisted()
+    }
+  })
+}
+
+_kind(column: _Column) -> Kind {
+  let declared = column.declared
+  let name = string.lowercase(column.name)
+  let has = fn(part) { string.contains(declared, part) }
+  let named = fn(parts: List(String)) {
+    list.any(parts, fn(part) {
+      name == part || string.ends_with(name, "_" + part)
+    })
+  }
+  match Nil {
+    _ if has("BOOL") -> Kind.Boolean
+    _ if has("INT") -> Kind.Integer
+    _ if has("DATETIME") || has("TIMESTAMP") -> Kind.DateTime
+    _ if has("DATE") -> Kind.Date
+    _ if has("REAL") || has("FLOA") || has("DOUB") || has("NUMERIC") || has(
+      "DECIMAL"
+    ) -> Kind.Decimal
+    _ if named(["email"]) -> Kind.Email
+    _ if named(["url", "website", "link"]) -> Kind.Url
+    _ if named(
+      [
+        "body",
+        "content",
+        "description",
+        "details",
+        "notes",
+        "summary",
+        "bio",
+        "text",
+        "message",
+        "comment"
+      ]
+    ) -> Kind.LongText
+    _ -> Kind.Text
+  }
+}
+
+// Columns that hold credentials are sensitive by name.
+_secret(column: String) -> Bool {
+  let name = string.lowercase(column)
+  list.any(
+    [
+      "password",
+      "password_hash",
+      "password_digest",
+      "encrypted_password",
+      "token",
+      "secret",
+      "api_key",
+      "otp_secret"
+    ],
+    fn(word) { name == word }
+  ) || list.any(
+    ["_token", "_secret", "_password", "_hash", "_api_key"],
+    fn(ending) {
+      string.ends_with(name, ending)
+    }
+  )
+}
+
+// --- reading ----------------------------------------------------------------
+
+_select(t: _Table) -> String {
+  match t.key {
+    "rowid" -> "SELECT rowid AS \"__rowid\", * FROM " + _quote(t.name)
+    _ -> "SELECT * FROM " + _quote(t.name)
+  }
+}
+
+_page(t: _Table, query: Query) -> Result(Page, String) {
+  let searched = list.filter(t.fields, fn(found: Field) {
+    // Sensitive values are never searched: a search would reveal them.
+    !found.redacted && match found.kind {
+      Kind.Text | Kind.LongText | Kind.Email | Kind.Url -> True
+      _ -> False
+    }
+  })
+  let #(where, parameters) = match #(string.trim(query.search), searched) {
+    #("", _) | #(_, []) -> #("", [])
+    #(text, _) -> {
+      let pattern = "%" + _like(text) + "%"
+      #(
+        " WHERE " + string.join(
+          list.map(searched, fn(found: Field) {
+            _quote(found.name) + " LIKE ? ESCAPE '\\'"
+          }),
+          " OR "
+        ),
+        list.map(searched, fn(_) { value.Text(pattern) })
+      )
+    }
+  }
+  // Only a known field is ever placed in the SQL.
+  let order = match list.find(t.fields, fn(found: Field) {
+    found.name == query.sort
+  }) {
+    Some(found) -> _quote(found.name)
+    None -> _quote(t.key)
+  }
+  let direction = match query.descending {
+    True -> " DESC"
+    False -> " ASC"
+  }
+  let counted = _run(
+    sqliter.query(
+      t.db,
+      "SELECT COUNT(*) AS \"total\" FROM " + _quote(t.name) + where,
+      value.Positional(parameters)
+    )
+  )?
+  let total = match counted {
+    [found] -> match int.parse(_text(found, "total")) {
+      Ok(number) -> number
+      Error(_) -> 0
+    }
+    _ -> 0
+  }
+  let rows = _run(
+    sqliter.query(
+      t.db,
+      _select(t) + where + " ORDER BY " + order + direction + " LIMIT ? OFFSET ?",
+      value.Positional(
+        list.concat(
+          parameters,
+          [value.Integer(query.limit), value.Integer(query.offset)]
+        )
+      )
+    )
+  )?
+  Ok(Page(list.map(rows, fn(found) { _record(t, found) }), total))
+}
+
+_find(t: _Table, id: String) -> Result(Option(Record), String) {
+  let rows = _run(
+    sqliter.query(
+      t.db,
+      _select(t) + " WHERE " + _quote(t.key) + " = ? LIMIT 1",
+      value.Positional([_key_value(t, id)])
+    )
+  )?
+  match rows {
+    [found, ..] -> Ok(Some(_record(t, found)))
+    [] -> Ok(None)
+  }
+}
+
+_record(t: _Table, found: Row) -> Record {
+  let id = match t.key {
+    "rowid" -> _text(found, "__rowid")
+    key -> _text(found, key)
+  }
+  Record(
+    id,
+    list.map(t.fields, fn(field: Field) {
+      let text = _text(found, field.name)
+      #(field.name, match #(field.kind, text) {
+        #(Kind.Boolean, "1") -> "true"
+        #(Kind.Boolean, "0") -> "false"
+        _ -> text
+      })
+    })
+  )
+}
+
+// --- writing ----------------------------------------------------------------
+
+// An empty value is NULL, except in a NOT NULL column: there it is left
+// out, so a new row gets the column's default and an edited one keeps its
+// value.
+_writable(t: _Table, values: List(#(String, String))) -> List(
+  #(String, value.Value)
+) {
+  list.filter_map(t.fields, fn(field: Field) {
+    let not_null = list.any(t.columns, fn(column: _Column) {
+      column.name == field.name && column.not_null
+    })
+    match #(field.editable, list.key_find(values, field.name)) {
+      #(True, Some("")) if not_null && field.kind != Kind.Boolean -> None
+      #(True, Some(text)) -> Some(#(field.name, _value(field, text)))
+      _ -> None
+    }
+  })
+}
+
+_value(field: Field, text: String) -> value.Value {
+  match #(field.kind, text) {
+    #(Kind.Boolean, "true") -> value.Integer(1)
+    #(Kind.Boolean, _) -> value.Integer(0)
+    #(_, "") -> value.Null()
+    #(Kind.Integer, _) -> match int.parse(text) {
+      Ok(number) -> value.Integer(number)
+      Error(_) -> value.Text(text)
+    }
+    #(Kind.Decimal, _) -> match float.parse(text) {
+      Ok(number) -> value.Real(number)
+      Error(_) -> match int.parse(text) {
+        Ok(number) -> value.Integer(number)
+        Error(_) -> value.Text(text)
+      }
+    }
+    _ -> value.Text(text)
+  }
+}
+
+_create(t: _Table, values: List(#(String, String))) -> Result(
+  Record,
+  List(#(String, String))
+) {
+  let writable = _writable(t, values)
+  let sql = match writable {
+    [] -> "INSERT INTO " + _quote(t.name) + " DEFAULT VALUES"
+    _ -> "INSERT INTO " + _quote(t.name) + " (" + string.join(
+      list.map(writable, fn(pair) { _quote(pair.0) }),
+      ", "
+    ) + ") VALUES (" + string.join(list.map(writable, fn(_) { "?" }), ", ") + ")"
+  }
+  let changes = _written(sqliter.execute(
+    t.db,
+    sql,
+    value.Positional(list.map(writable, fn(pair) { pair.1 }))
+  ))?
+  // A table keyed by an integer or by rowid finds the new row by rowid;
+  // others by the key that was given.
+  let id = match list.key_find(values, t.key) {
+    Some(given) if given != "" -> given
+    _ -> int.to_string(changes.last_insert_rowid)
+  }
+  _found(t, id)
+}
+
+_update(t: _Table, id: String, values: List(#(String, String))) -> Result(
+  Record,
+  List(#(String, String))
+) {
+  let writable = _writable(t, values)
+  let _ = match writable {
+    [] -> Ok(Nil)
+    _ -> {
+      let _ = _written(sqliter.execute(
+        t.db,
+        "UPDATE " + _quote(t.name) + " SET " + string.join(
+          list.map(writable, fn(pair) { _quote(pair.0) + " = ?" }),
+          ", "
+        ) + " WHERE " + _quote(t.key) + " = ?",
+        value.Positional(
+          list.concat(
+            list.map(writable, fn(pair) { pair.1 }),
+            [_key_value(t, id)]
+          )
+        )
+      ))?
+      Ok(Nil)
+    }
+  }?
+  let next = match list.key_find(values, t.key) {
+    Some(given) if given != "" -> given
+    _ -> id
+  }
+  _found(t, next)
+}
+
+_found(t: _Table, id: String) -> Result(Record, List(#(String, String))) {
+  match _find(t, id) {
+    Ok(Some(record)) -> Ok(record)
+    Ok(None) -> Error(
+      [#("", "The record was saved but could not be read back.")]
+    )
+    Error(message) -> Error([#("", message)])
+  }
+}
+
+_delete(t: _Table, id: String) -> Result(Nil, String) {
+  let _ = _run(sqliter.execute(
+    t.db,
+    "DELETE FROM " + _quote(t.name) + " WHERE " + _quote(t.key) + " = ?",
+    value.Positional([_key_value(t, id)])
+  ))?
+  Ok(Nil)
+}
+
+_key_value(t: _Table, id: String) -> value.Value {
+  let numeric = t.key == "rowid" || list.any(t.columns, fn(column: _Column) {
+    column.name == t.key && string.contains(column.declared, "INT")
+  })
+  match #(numeric, int.parse(id)) {
+    #(True, Ok(number)) -> value.Integer(number)
+    _ -> value.Text(id)
+  }
+}
+
+// --- helpers ----------------------------------------------------------------
+
+_run(outcome: Result(a, error.Error)) -> Result(a, String) {
+  match outcome {
+    Ok(found) -> Ok(found)
+    Error(problem) -> Error(problem.message)
+  }
+}
+
+_written(outcome: Result(a, error.Error)) -> Result(a, List(#(String, String))) {
+  match outcome {
+    Ok(found) -> Ok(found)
+    Error(problem) -> Error([#("", _constraint(problem.message))])
+  }
+}
+
+// SQLite's own words, made a little friendlier for the common cases.
+_constraint(message: String) -> String {
+  match string.contains(message, "UNIQUE constraint failed") {
+    True -> "Another record already has this value: " + message
+    False -> match string.contains(message, "FOREIGN KEY constraint failed") {
+      True -> "This refers to a record that does not exist, or other records refer to it."
+      False -> message
+    }
+  }
+}
+
+_text(found: Row, name: String) -> String {
+  match row.named(found, name) {
+    Ok(cell) -> match cell {
+      value.Integer(number) -> int.to_string(number)
+      value.Real(number) -> float.to_string(number)
+      value.Text(text) -> text
+      value.Null() -> ""
+      _ -> "(binary)"
+    }
+    Error(_) -> ""
+  }
+}
+
+_quote(identifier: String) -> String {
+  "\"" + string.replace(identifier, "\"", "\"\"") + "\""
+}
+
+_like(text: String) -> String {
+  text
+  |> string.replace("\\", "\\\\")
+  |> string.replace("%", "\\%")
+  |> string.replace("_", "\\_")
+}
+
+/// Store an event in the application's hotspur_admin_audit table.
+record_audit(db: sqliter.Session, event: AuditEvent) -> Result(Nil, String) {
+  match sqliter.execute(
+    db,
+    "INSERT INTO hotspur_admin_audit (actor, action, resource, record_id, request_id) VALUES (?, ?, ?, ?, ?)",
+    value.Positional([
+      value.Text(event.user),
+      value.Text(event.action),
+      value.Text(event.resource),
+      value.Text(event.id),
+      value.Text(event.request_id)
+    ])
+  ) {
+    Ok(_) -> Ok(Nil)
+    Error(problem) -> Error(problem.message)
+  }
+}
