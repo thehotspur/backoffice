@@ -8,8 +8,10 @@ An admin panel for Hotspur apps: sign in, then list, search, create, edit, delet
 ## Installation
 
 ```sh
-hotspur add spur backoffice
+hotspur install backoffice
 ```
+
+This runs `hotspur admin install`, which writes the panel for the development database's tables and mounts it at `/admin`.
 
 ## Usage
 

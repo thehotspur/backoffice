@@ -1,6 +1,7 @@
 name = "backoffice"
-hotspur = ">= 0.1.0 and < 0.2.0"
+hotspur = ">= 0.2.0 and < 1.0.0"
 kind = "runtime"
+install = "hotspur admin install"
 usage = """
 backoffice.mount(application, backoffice.Admin("/admin", "My admin", [sqlite.table(db, "books")]))
 """

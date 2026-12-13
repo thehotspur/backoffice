@@ -14,7 +14,7 @@
 ////
 //// import hotspur as server
 //// import pooka/http
-//// import admin
+//// import backoffice
 //// import backoffice/sqlite
 //// import sqliter
 ////
@@ -55,6 +55,7 @@ module backoffice
 
 import comma
 import hotspur as app
+import hotspur/tools as registry
 import hotspur/auth
 import hotspur/config
 import hotspur/diagnostics
@@ -318,7 +319,7 @@ class Resource(
   ///
   /// import hotspur as server
   /// import pooka/http
-  /// import admin
+  /// import backoffice
   /// import backoffice/sqlite
   /// import sqliter
   ///
@@ -505,20 +506,23 @@ _mount_with(
   credentials: Credentials,
   tools: List(app.Route)
 ) -> app.Application {
-  let mounted = app.Application(
+  match application.environment {
+    app.Environment.Development -> registry.register(
+      registry.Tool(
+        panel.path,
+        "▤",
+        panel.title,
+        "Browse and edit the app's records"
+      )
+    )
+    _ -> Nil
+  }
+  application.with_routes(
     list.concat(
       routes_with_tools(panel, credentials, application.environment, tools),
       application.routes
-    ),
-    application.middleware,
-    application.workers,
-    application.environment,
-    application.welcome_page
+    )
   )
-  match application.html_errors() {
-    True -> mounted
-    False -> mounted.as_api()
-  }
 }
 
 class _Panel(admin: Admin, user: String, password: String)
